@@ -1,13 +1,9 @@
 audacity
-avr-libc
 btrfs-progs
 colord
 cups
 ddcutil
 dvisvgm
-electron42
-electron43
-electron44
 elfutils
 fuse2
 gd
@@ -37,10 +33,7 @@ python-pillow
 qca
 qcoro
 qemu
-qt6-webengine
 ruby
-shellcheck
-signal-desktop
 spandsp
 spice
 spice-gtk
