@@ -1,0 +1,108 @@
+name: build
+on:
+  schedule:
+    - cron: "23 * * * *"   # hourly: prune outdated packages fast, then rebuild
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [packages.txt, exclude.txt, build.sh, publish.sh, .github/workflows/build.yml]
+
+concurrency:
+  group: repo
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    container: archlinux:base
+    outputs:
+      need: ${{ steps.plan.outputs.need }}
+      changed: ${{ steps.plan.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        run: |
+          pacman -Syu --noconfirm --needed jq
+          url=https://github.com/$GITHUB_REPOSITORY/releases/download/repo
+          declare -A arch ours
+          # Arch: pkgbase -> version
+          while read -r b v; do arch[$b]=$v; done < <( { tar -xOf /var/lib/pacman/sync/core.db --wildcards '*/desc'
+            tar -xOf /var/lib/pacman/sync/extra.db --wildcards '*/desc'; } |
+            awk '/^%BASE%/{getline b} /^%VERSION%/{getline v; print b, v}' | sort -u)
+          # ours: pkgbase -> version without our .1 pkgrel suffix
+          if curl -fsSL -o our.db "$url/arch-v3.db"; then
+            while read -r b v; do ours[$b]=${v%.1}; done < <(tar -xOf our.db --wildcards '*/desc' |
+              awk '/^%BASE%/{getline b} /^%VERSION%/{getline v; print b, v}' | sort -u)
+          fi
+          curl -fsSL -o failed.txt "$url/failed.txt" || touch failed.txt
+          want=$(grep -v '^#' packages.txt | sort -u)
+          need=() changed=()
+          for b in $want; do
+            v=${arch[$b]:-}; [ -n "$v" ] || { echo "::warning::$b not in Arch repos"; continue; }
+            [ "${ours[$b]:-}" = "$v" ] && continue
+            [ -n "${ours[$b]:-}" ] && changed+=("$b")   # outdated: prune now
+            t=${v//:/-}
+            grep -qx "$b $t" failed.txt && { echo "skip $b $t (failed before)"; continue; }
+            need+=("$(jq -nc --arg b "$b" --arg t "$t" '{base:$b, tag:$t}')"); changed+=("$b")
+          done
+          for b in "${!ours[@]}"; do grep -qx "$b" <<<"$want" || changed+=("$b"); done   # dropped from list
+          echo "need=$(printf '%s\n' "${need[@]}" | jq -sc .)" >> "$GITHUB_OUTPUT"
+          echo "changed=$(printf '%s\n' "${changed[@]}" | jq -Rsc 'split("\n") | map(select(length > 0)) | unique')" >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+  prune:   # remove outdated packages before the (possibly hours-long) builds
+    needs: plan
+    if: needs.plan.outputs.changed != '[]'
+    runs-on: ubuntu-latest
+    container: archlinux:base
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./publish.sh
+        env:
+          PRUNE: "1"
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          CHANGED: ${{ needs.plan.outputs.changed }}
+
+  build:
+    needs: [plan, prune]
+    if: always() && needs.plan.outputs.need != '[]' && needs.prune.result == 'success'
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        pkg: ${{ fromJSON(needs.plan.outputs.need) }}
+    name: build ${{ matrix.pkg.base }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./build.sh "${{ matrix.pkg.base }}" "${{ matrix.pkg.tag }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.pkg.base }}
+          path: out/*.pkg.tar.zst
+          retention-days: 1
+
+  publish:
+    needs: [plan, build]
+    if: always() && needs.plan.outputs.need != '[]' && needs.build.result != 'skipped'
+    runs-on: ubuntu-latest
+    container: archlinux:base
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        continue-on-error: true   # all builds may have failed
+        with:
+          pattern: pkg-*
+          path: pkgs
+      - run: ./publish.sh
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          CHANGED: ${{ needs.plan.outputs.changed }}
+          NEED: ${{ needs.plan.outputs.need }}

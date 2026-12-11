@@ -1,0 +1,17 @@
+# pkgbases never built: one extended regex per line (full match). Reason required.
+# cef: Chromium build, far beyond the 6 h GitHub job limit
+cef
+# ghc + haskell-*: GHC ignores CFLAGS/-march, a rebuild changes nothing
+ghc
+haskell-.*
+# repackaged upstream binaries: nothing is compiled
+discord
+# Chromium-based builds: exceed the 6 h GitHub job limit
+electron[0-9]*
+qt6-webengine
+# Haskell (GHC ignores -march)
+shellcheck
+# cross-compiled for AVR microcontrollers, -march irrelevant
+avr-libc
+# Electron app (JS); trademark restrictions on redistribution
+signal-desktop
