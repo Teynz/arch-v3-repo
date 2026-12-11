@@ -48,7 +48,7 @@ if [ -z "${PRUNE:-}" ]; then
   done < <(jq -r '.[] | "\(.base) \(.ver)"' <<<"$NEED")
   (( ${#new[@]} )) && repo-add "$R.db.tar.zst" "${new[@]}"
 fi
-sort -u state.new > state.txt
+{ echo "# pkgbase arch-version-built-from ok|failed"; grep -v "^#" state.new | sort -u; } > state.txt
 
 sigs=(); for n in "${new[@]}"; do sigs+=("$n.sig"); done
 (( ${#new[@]} )) && gh release upload "$T" --clobber "${new[@]}" "${sigs[@]}"

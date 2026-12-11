@@ -47,7 +47,7 @@ jobs:
             awk '/^%BASE%/{getline b} /^%VERSION%/{getline v; print b, v}' | sort -u)
           # state.txt: pkgbase -> Arch version it was built from
           curl -fsSL -o state.txt "https://github.com/$GITHUB_REPOSITORY/releases/download/repo/state.txt" || touch state.txt
-          while read -r b v s; do [ "$s" = ok ] && ok[$b]=$v || failed[$b]=$v; done < state.txt
+          while read -r b v s; do [[ $b == \#* ]] && continue; [ "$s" = ok ] && ok[$b]=$v || failed[$b]=$v; done < state.txt
           want=$(grep -v '^#' packages.txt | sort -u)
           need=() changed=()
           for b in $want; do
