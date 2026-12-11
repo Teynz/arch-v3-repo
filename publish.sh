@@ -39,9 +39,14 @@ fi
 
 new=()
 if [ -z "${PRUNE:-}" ]; then
-  shopt -s nullglob
+  # map pkgbase -> files via .PKGINFO (download-artifact flattens the dir when only one artifact exists)
+  declare -A byb=()
+  while IFS= read -r -d '' f; do
+    pb=$(bsdtar -xOf "$f" .PKGINFO | sed -n 's/^pkgbase = //p')
+    byb[$pb]+="$f"$'\n'
+  done < <(find ../pkgs -name '*.pkg.tar.zst' -print0 2>/dev/null)
   while read -r b v; do
-    files=(../pkgs/"pkg-$b"/*.pkg.tar.zst)
+    mapfile -t files < <(printf '%s' "${byb[$b]:-}")
     if (( ${#files[@]} )); then
       for f in "${files[@]}"; do
         n=$(basename "$f"); n=${n//:/.}   # GitHub asset names cannot contain ':'
