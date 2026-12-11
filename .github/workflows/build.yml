@@ -46,7 +46,9 @@ jobs:
             tar -xOf /var/lib/pacman/sync/extra.db --wildcards '*/desc'; } |
             awk '/^%BASE%/{getline b} /^%VERSION%/{getline v; print b, v}' | sort -u)
           # state.txt: pkgbase -> Arch version it was built from
-          curl -fsSL -o state.txt "https://github.com/$GITHUB_REPOSITORY/releases/download/repo/state.txt" || touch state.txt
+          # 404 = no state yet; any other error aborts (never treat an outage as "empty")
+          code=$(curl -sSL -o state.txt -w '%{http_code}' "https://github.com/$GITHUB_REPOSITORY/releases/download/repo/state.txt")
+          case $code in 200) ;; 404) : > state.txt ;; *) echo "state.txt download failed: HTTP $code"; exit 1 ;; esac
           while read -r b v s; do [[ $b == \#* ]] && continue; [ "$s" = ok ] && ok[$b]=$v || failed[$b]=$v; done < state.txt
           want=$(grep -v '^#' packages.txt | sort -u)
           need=() changed=()

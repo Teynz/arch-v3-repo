@@ -20,10 +20,16 @@ gh release view "$T" >/dev/null 2>&1 ||
 
 mkdir -p repo && cd repo
 jq -r '.[]' <<<"$CHANGED" > changed.txt
-gh release download "$T" -p state.txt 2>/dev/null || touch state.txt
+# an asset that exists MUST download; only a missing asset means "start empty"
+assets=$(gh release view "$T" --json assets -q '.assets[].name')   # fails -> abort
+fetch() {   # 0 = downloaded, 1 = asset absent, download error = abort
+  grep -qx "$1" <<<"$assets" || return 1
+  gh release download "$T" -p "$1" || { echo "download of $1 failed" >&2; exit 1; }
+}
+fetch state.txt || touch state.txt
 awk 'FILENAME == ARGV[1] { c[$1] = 1; next } !($1 in c)' changed.txt state.txt > state.new
 
-if gh release download "$T" -p "$R.db" -p "$R.files"; then
+if fetch "$R.db" && fetch "$R.files"; then
   mv "$R.db" "$R.db.tar.zst"; mv "$R.files" "$R.files.tar.zst"
   old=$(tar -xOf "$R.db.tar.zst" --wildcards '*/desc' | awk 'FILENAME == ARGV[1] { c[$1] = 1; next }
     /^%NAME%/ { getline name } /^%BASE%/ { getline b; if (b in c) print name }' changed.txt -)
@@ -57,7 +63,8 @@ gh release upload "$T" --clobber state.txt
 rm -f "$R.db" "$R.files"
 cp "$R.db.tar.zst" "$R.db"; cp "$R.files.tar.zst" "$R.files"
 sign "$R.db"; sign "$R.files"
-gh release upload "$T" --clobber "$R.db.sig" "$R.files.sig" "$R.db" "$R.files"
+gh release upload "$T" --clobber "$R.db.sig" "$R.files.sig" "$R.files"
+gh release upload "$T" --clobber "$R.db"   # db last
 
 # delete assets no longer referenced by the db
 keep=$( { printf '%s\n' "$R.db" "$R.db.sig" "$R.files" "$R.files.sig" state.txt
