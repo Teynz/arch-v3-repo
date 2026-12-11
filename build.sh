@@ -26,9 +26,13 @@ cd /home/builder
 sudo -u builder git clone -q --depth 1 --branch "$tag" \
   "https://gitlab.archlinux.org/archlinux/packaging/packages/$base.git" src
 cd src
-# .1 pkgrel suffix: our build sorts newer than Arch's identical version
-sed -E -i 's/^pkgrel=([0-9]+(\.[0-9]+)?)[[:space:]]*$/pkgrel=\1.1/' PKGBUILD
-grep -Eq '^pkgrel=[0-9]+(\.[0-9]+)?\.1$' PKGBUILD || { echo "pkgrel rewrite failed" >&2; exit 1; }
+# pkgrel N -> N.1, N.M -> N.(M+1) (as ALHP: replace, never append): our build
+# sorts just above Arch's identical version; staleness is tracked in state.txt
+rel=$(sed -nE 's/^pkgrel=([0-9]+(\.[0-9]+)?)[[:space:]]*$/\1/p' PKGBUILD)
+[ -n "$rel" ] || { echo "unsupported pkgrel line" >&2; exit 1; }
+if [[ $rel == *.* ]]; then new="${rel%.*}.$(( ${rel#*.} + 1 ))"; else new="$rel.1"; fi
+sed -i "s/^pkgrel=.*/pkgrel=$new/" PKGBUILD
+echo "pkgrel $rel -> $new"
 
 # sources are verified by the checksums in Arch's PKGBUILD; upstream PGP
 # signatures are skipped (no keyring in CI); tests skipped (often fail in containers)
