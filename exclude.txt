@@ -6,6 +6,7 @@ ghc
 haskell-.*
 # repackaged upstream binaries: nothing is compiled
 discord
+obsidian
 # Chromium-based builds: exceed the 6 h GitHub job limit
 electron[0-9]*
 qt6-webengine
@@ -13,5 +14,7 @@ qt6-webengine
 shellcheck
 # cross-compiled for AVR microcontrollers, -march irrelevant
 avr-libc
+# guest firmware (arch=any, built for the emulated machine), -march irrelevant
+seabios
 # Electron app (JS); trademark restrictions on redistribution
 signal-desktop

@@ -1,14 +1,14 @@
 #!/bin/bash
 # Runs on the laptop. Writes packages.txt: pkgbases of installed official Arch
 # packages (core/extra) that CachyOS does not ship (neither generic nor v3) and
-# that contain at least MIN_KIB of native (ELF) code. Commits + pushes if changed.
+# that contain native (ELF) code (at least MIN_KIB, default 0 = any). Commits + pushes if changed.
 # Metric: installed ELF bytes per pkgbase = amount of compiled code that a
 # -march=x86-64-v3 rebuild can affect. Pure data/script/Electron-wrapper
 # packages score 0 and are skipped automatically.
 # DBPATH=... uses another pacman db path (e.g. with pre-downloaded sync dbs).
 set -euo pipefail
 cd "$(dirname "$0")"
-MIN_KIB=${MIN_KIB:-256}
+MIN_KIB=${MIN_KIB:-0}   # 0 = every pkgbase with any native code
 P=(pacman ${DBPATH:+--dbpath "$DBPATH"})
 
 names() { "${P[@]}" -Sl "$@" 2>/dev/null | awk '{print $2}' | sort -u; }
