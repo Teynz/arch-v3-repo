@@ -1,5 +1,14 @@
+audacity
+github-cli
 kmod
 libimagequant
+nextcloud-client
+nodejs-lts-jod
 pipewire
 qcoro
+qemu
+ruby
+systemd
 tar
+webkit2gtk-4.1
+wxwidgets
