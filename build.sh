@@ -36,6 +36,11 @@ echo "pkgrel $rel -> $new"
 
 # sources are verified by the checksums in Arch's PKGBUILD; upstream PGP
 # signatures are skipped (no keyring in CI); tests skipped (often fail in containers)
+# fetch sources with retries (upstream servers fail transiently), then build
+for i in 1 2 3; do
+  sudo -u builder makepkg --verifysource --skippgpcheck --noconfirm && break
+  (( i < 3 )) || exit 1; echo "source fetch failed, retry $i/2 in 60 s"; sleep 60
+done
 sudo -u builder makepkg -s --noconfirm --nocheck --skippgpcheck
 mv ./*.pkg.tar.zst "$out/"
 ls -l "$out"
