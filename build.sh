@@ -4,6 +4,7 @@
 set -euo pipefail
 base=$1 tag=$2
 out=$PWD/out
+conf=$PWD/buildopts.conf
 mkdir -p "$out"
 
 pacman -Syu --noconfirm --needed git
@@ -17,6 +18,7 @@ RUSTFLAGS+=" -C target-cpu=x86-64-v3"
 MAKEFLAGS="-j$(nproc)"
 OPTIONS=("${OPTIONS[@]/#debug/!debug}")
 export GOAMD64=v3
+COMPRESSZST=(zstd -c -T0 --ultra -20 -)   # as Arch (devtools)
 EOF
 # fail loudly if the flag substitution stopped matching Arch's makepkg.conf
 bash -c 'source /etc/makepkg.conf; for f in /etc/makepkg.conf.d/*.conf; do source "$f"; done
@@ -26,6 +28,19 @@ cd /home/builder
 sudo -u builder git clone -q --depth 1 --branch "$tag" \
   "https://gitlab.archlinux.org/archlinux/packaging/packages/$base.git" src
 cd src
+# extra args from buildopts.conf via wrappers in front of /usr/bin (PKGBUILD untouched)
+while IFS=$'\t' read -r b tool args; do
+  [ "$b" = "$base" ] || continue
+  case $tool in
+    meson) cond='[ "$1" = setup ]' ;;
+    cmake) cond='case " $* " in *" -S"*|*" -B"*) true ;; *) false ;; esac' ;;
+    *) echo "unknown tool '$tool' in buildopts.conf" >&2; exit 1 ;;
+  esac
+  printf '#!/bin/bash\nif %s; then touch /tmp/buildopts-used; exec /usr/bin/%s "$@" %s; fi\nexec /usr/bin/%s "$@"\n' \
+    "$cond" "$tool" "$args" "$tool" > "/usr/local/bin/$tool"
+  chmod 755 "/usr/local/bin/$tool"; echo "buildopts: $tool += $args"; want_opts=1
+done < <(grep -v '^#' "$conf")
+
 # pkgrel N -> N.1, N.M -> N.(M+1) (as ALHP: replace, never append): our build
 # sorts just above Arch's identical version; staleness is tracked in state.txt
 rel=$(sed -nE 's/^pkgrel=([0-9]+(\.[0-9]+)?)[[:space:]]*$/\1/p' PKGBUILD)
@@ -42,5 +57,8 @@ for i in 1 2 3; do
   (( i < 3 )) || exit 1; echo "source fetch failed, retry $i/2 in 60 s"; sleep 60
 done
 sudo -u builder makepkg -s --noconfirm --nocheck --skippgpcheck
+if [ -n "${want_opts:-}" ] && [ ! -e /tmp/buildopts-used ]; then
+  echo "buildopts.conf entry for $base was never applied" >&2; exit 1
+fi
 mv ./*.pkg.tar.zst "$out/"
 ls -l "$out"
