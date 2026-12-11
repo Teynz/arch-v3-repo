@@ -60,5 +60,6 @@ sudo -u builder makepkg -s --noconfirm --nocheck --skippgpcheck
 if [ -n "${want_opts:-}" ] && [ ! -e /tmp/buildopts-used ]; then
   echo "buildopts.conf entry for $base was never applied" >&2; exit 1
 fi
-mv ./*.pkg.tar.zst "$out/"
+# ':' (epoch) is invalid in artifact and release asset names; pacman uses %FILENAME% from the db
+for f in ./*.pkg.tar.zst; do mv "$f" "$out/$(basename "${f//:/.}")"; done
 ls -l "$out"
