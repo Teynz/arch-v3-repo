@@ -1,0 +1,13 @@
+# arch-v3-local: pacman talks to http://127.0.0.1:8871; systemd only listens (no process runs).
+# Each connection starts one short-lived arch-v3-local@.service instance (Accept=yes).
+[Unit]
+Description=arch-v3 pacman repo filter (on-demand, loopback only)
+
+[Socket]
+ListenStream=127.0.0.1:8871
+Accept=yes
+MaxConnections=16
+MaxConnectionsPerSource=16
+
+[Install]
+WantedBy=sockets.target

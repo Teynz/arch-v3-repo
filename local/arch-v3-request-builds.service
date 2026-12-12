@@ -1,0 +1,11 @@
+# User unit (your git credentials): installed core/extra packages not shipped by CachyOS
+# -> packages.txt -> commit + push -> GitHub builds them; uninstalled ones are dropped.
+[Unit]
+Description=arch-v3: update packages.txt from installed packages and push
+
+[Service]
+Type=oneshot
+# set to your clone of Teynz/arch-v3-repo
+Environment=REPO=%h/arch-v3-repo
+ExecStartPre=/usr/bin/sleep 120
+ExecStart=/usr/bin/bash -c 'cd "$REPO" && git pull -q --ff-only && ./update-list.sh'

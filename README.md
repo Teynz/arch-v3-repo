@@ -19,6 +19,8 @@ Split packages (e.g. `systemd`, `systemd-libs`) are always built, published and 
 
 ## Use (pacman.conf, place after the CachyOS repos, before `[core]`)
 
+Recommended instead of the plain `Server` below: [`local/`](local/README.md), an on-demand local filter that only offers v3 builds of the current Arch version (stale or failed builds fall back to Arch automatically) and keeps `packages.txt` in sync with your installed packages.
+
 ```
 [arch-v3]
 Server = https://github.com/Teynz/arch-v3-repo/releases/download/repo

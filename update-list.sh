@@ -50,7 +50,9 @@ for b in "${!base_bytes[@]}"; do
 done | sort -rn | tee /dev/stderr | cut -f2 | sort > packages.txt
 
 if ! git diff --quiet -- packages.txt || ! git ls-files --error-unmatch packages.txt >/dev/null 2>&1; then
-  git add packages.txt && git commit -qm "Update package list" && { git remote get-url origin &>/dev/null && git push -q || true; } && echo "packages.txt updated (committed; pushed if remote set)"
+  git add packages.txt && git commit -qm "Update package list" -- packages.txt   # only this file, never other staged changes
+  if git remote get-url origin &>/dev/null; then git push -q; fi                  # push failure = non-zero exit (visible in systemd)
+  echo "packages.txt updated (committed; pushed if remote set)"
 else
   echo "packages.txt unchanged"
 fi

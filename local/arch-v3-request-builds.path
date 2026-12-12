@@ -1,0 +1,9 @@
+# User unit: when pacman stores a new arch-v3 db (every `pacman -Sy`), refresh the build demand.
+[Unit]
+Description=arch-v3: refresh build demand after pacman -Sy
+
+[Path]
+PathChanged=/var/lib/pacman/sync/arch-v3.db
+
+[Install]
+WantedBy=default.target
