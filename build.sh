@@ -10,7 +10,7 @@ mkdir -p "$out"
 pacman -Syu --noconfirm --needed git
 useradd -m builder
 echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
-# PATH as in a login shell (Arch's perlbin.sh adds core_perl: pod2man etc.); sudo resets it otherwise
+# sudo resets PATH; add the perl script dirs a login shell gets from perlbin.sh (pod2man etc.)
 echo 'Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/bin/site_perl:/usr/bin/vendor_perl:/usr/bin/core_perl"' \
   >> /etc/sudoers.d/builder
 
@@ -28,7 +28,8 @@ EOF
 bash -c 'source /etc/makepkg.conf; for f in /etc/makepkg.conf.d/*.conf; do source "$f"; done
          echo "CFLAGS=$CFLAGS"; [[ $CFLAGS == *-march=x86-64-v3* && $CXXFLAGS == *-march=x86-64-v3* ]]'
 
-# GitLab project name as devtools maps it ('+' -> 'plus', reserved name 'tree' -> 'unix-tree')
+# GitLab project name: subset of devtools' mapping ('+' -> 'plus', reserved 'tree' -> 'unix-tree');
+# names like 'a+b' map differently in devtools (none in packages.txt)
 project=${base//+/plus}; [ "$project" = tree ] && project=unix-tree
 cd /home/builder
 sudo -u builder git clone -q --depth 1 --branch "$tag" \
@@ -62,8 +63,9 @@ echo "pkgrel $rel -> $new"
 # sources are verified by the checksums in Arch's PKGBUILD; upstream PGP
 # signatures are skipped (no keyring in CI); tests skipped (often fail in containers)
 # install (make)depends before fetching, as devtools does: VCS sources need their tool (e.g. hg)
-mapfile -t deps < <(sudo -u builder makepkg --printsrcinfo |   # pkgbase block only, as makepkg -s
-  awk -F' = ' '/^pkgname = /{exit} /^\t(make)?depends(_x86_64)? = /{print $2}' | sort -u)
+# shellcheck disable=SC2024  # root writes the file on purpose
+sudo -u builder makepkg --printsrcinfo > /tmp/srcinfo   # own step: a failure aborts here
+mapfile -t deps < <(awk -F' = ' '/^pkgname = /{exit} /^\t(make)?depends(_x86_64)? = /{print $2}' /tmp/srcinfo | sort -u)  # pkgbase block only, as makepkg -s
 deps+=("${extra[@]}")
 (( ${#deps[@]} == 0 )) || pacman -S --noconfirm --needed --asdeps "${deps[@]}"
 # fetch sources with retries (upstream servers fail transiently), then build

@@ -1,10 +1,9 @@
 name: build
 on:
   schedule:
-    # hourly: an Arch update removes our older build within ~1 h (pacman falls back to Arch), then rebuilds;
-    # daily 04:23 UTC also retries builds that failed for the current Arch version (transient errors)
+    # hourly: an Arch update removes our older build within ~1 h if no build run is active (runs are
+    # serialized), then rebuilds; a build that failed for the current Arch version is retried once per UTC day
     - cron: "53 * * * *"
-    - cron: "23 4 * * *"
   workflow_dispatch:   # manual run: also retries failed builds
   push:                # build fixes: also retry failed builds
     branches: [main]
@@ -38,15 +37,16 @@ jobs:
     outputs:
       need: ${{ steps.plan.outputs.need }}
       changed: ${{ steps.plan.outputs.changed }}
+      stale: ${{ steps.plan.outputs.stale }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: plan
-        env:   # retry builds that failed for the current Arch version? (not on hourly runs)
-          RETRY: ${{ (github.event_name != 'schedule' || github.event.schedule == '23 4 * * *') && '1' || '' }}
+        env:   # push/manual: retry all failed builds; hourly: only those not attempted today (date in state.txt)
+          RETRY: ${{ github.event_name != 'schedule' && '1' || '' }}
         run: |
           pacman -Syu --noconfirm --needed jq
           # Arch (core/extra sync dbs, never testing): pkgbase -> version
-          declare -A arch ok failed
+          declare -A arch ok failed fdate
           while read -r b v; do arch[$b]=$v; done < <( { tar -xOf /var/lib/pacman/sync/core.db --wildcards '*/desc'
             tar -xOf /var/lib/pacman/sync/extra.db --wildcards '*/desc'; } |
             awk '/^%BASE%/{getline b} /^%VERSION%/{getline v; print b, v}' | sort -u)
@@ -54,24 +54,29 @@ jobs:
           # 404 = no state yet; any other error aborts (never treat an outage as "empty")
           code=$(curl -sSL -o state.txt -w '%{http_code}' "https://github.com/$GITHUB_REPOSITORY/releases/download/repo/state.txt")
           case $code in 200) ;; 404) : > state.txt ;; *) echo "state.txt download failed: HTTP $code"; exit 1 ;; esac
-          while read -r b v s; do [[ $b == \#* ]] && continue; [ "$s" = ok ] && ok[$b]=$v || failed[$b]=$v; done < state.txt
+          while read -r b v s d; do [[ $b == \#* ]] && continue; [ "$s" = ok ] && ok[$b]=$v || { failed[$b]=$v; fdate[$b]=${d:-}; }; done < state.txt
           want=$(grep -v '^#' packages.txt | sort -u)
-          need=() changed=()
+          need=() changed=() stale=()   # stale: published builds to remove now (prune job)
+          today=$(date -u +%F)
           for b in $want; do
             v=${arch[$b]:-}; [ -n "$v" ] || { echo "::warning::$b not in Arch core/extra"; continue; }
             [ "${ok[$b]:-}" = "$v" ] && continue
-            [ -n "${ok[$b]:-}" ] && changed+=("$b")   # outdated: prune now
-            [ "${failed[$b]:-}" = "$v" ] && [ -z "$RETRY" ] && { echo "skip $b $v (failed before)"; continue; }
+            [ -n "${ok[$b]:-}" ] && changed+=("$b") stale+=("$b")   # outdated: prune now
+            [ "${failed[$b]:-}" = "$v" ] && [ -z "$RETRY" ] && [ "${fdate[$b]:-}" = "$today" ] &&
+              { echo "skip $b $v (failed today)"; continue; }
             need+=("$(jq -nc --arg b "$b" --arg v "$v" '{base:$b, ver:$v, tag:($v | gsub(":"; "-"))}')"); changed+=("$b")
           done
-          for b in "${!ok[@]}"; do grep -qx "$b" <<<"$want" || changed+=("$b"); done   # dropped from list
+          for b in "${!ok[@]}"; do grep -qx "$b" <<<"$want" || changed+=("$b") stale+=("$b"); done   # dropped from list
           echo "need=$(printf '%s\n' "${need[@]}" | jq -sc .)" >> "$GITHUB_OUTPUT"
-          echo "changed=$(printf '%s\n' "${changed[@]}" | jq -Rsc 'split("\n") | map(select(length > 0)) | unique')" >> "$GITHUB_OUTPUT"
+          for k in changed stale; do
+            declare -n arr=$k
+            echo "$k=$(printf '%s\n' "${arr[@]}" | jq -Rsc 'split("\n") | map(select(length > 0)) | unique')" >> "$GITHUB_OUTPUT"
+          done
           cat "$GITHUB_OUTPUT"
 
   prune:   # remove outdated packages before the (possibly hours-long) builds
     needs: plan
-    if: needs.plan.outputs.changed != '[]'
+    if: needs.plan.outputs.stale != '[]'
     runs-on: ubuntu-latest
     container: ghcr.io/archlinux/archlinux:base
     permissions:
@@ -83,11 +88,11 @@ jobs:
           PRUNE: "1"
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GH_TOKEN: ${{ github.token }}
-          CHANGED: ${{ needs.plan.outputs.changed }}
+          CHANGED: ${{ needs.plan.outputs.stale }}
 
   build:   # runs foreign build code: no secrets, read-only token
     needs: [plan, prune]
-    if: always() && needs.plan.outputs.need != '[]' && needs.prune.result == 'success'
+    if: always() && needs.plan.outputs.need != '[]' && (needs.prune.result == 'success' || needs.prune.result == 'skipped')
     runs-on: ubuntu-latest
     container: ghcr.io/archlinux/archlinux:base-devel
     permissions:

@@ -1,10 +1,10 @@
 #!/bin/bash
 # CI: update the pacman repo stored as assets of the GitHub release "repo".
-# state.txt (asset): "<pkgbase> <arch-version-built-from> <ok|failed>" per line.
+# state.txt (asset): "<pkgbase> <arch-version-built-from> ok|failed [<last attempt, UTC date>]" per line.
 # 1. Removes all packages of the pkgbases in $CHANGED (outdated or dropped) from
 #    db + state, so pacman falls back to Arch at once (PRUNE=1 runs before builds).
 # 2. Adds builds from ./pkgs/pkg-<base>/; bases in $NEED without a build are
-#    recorded as failed for that Arch version (retried daily, on push and on manual runs; never on hourly runs).
+#    recorded as failed for that Arch version (retried once per UTC day, and on push/manual runs).
 # Upload order: packages + signatures, then state, then db; orphans deleted last.
 set -euo pipefail
 R=arch-v3 T=repo
@@ -54,7 +54,7 @@ if [ -z "${PRUNE:-}" ]; then
       done
       echo "$b $v ok" >> state.new
     else
-      echo "$b $v failed" >> state.new
+      echo "$b $v failed $(date -u +%F)" >> state.new   # date: plan retries once per UTC day
     fi
   done < <(jq -r '.[] | "\(.base) \(.ver)"' <<<"$NEED")
   (( ${#new[@]} )) && repo-add "$R.db.tar.zst" "${new[@]}"
