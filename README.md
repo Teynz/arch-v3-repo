@@ -9,11 +9,11 @@ Personal pacman repository: official Arch Linux packages rebuilt with `-march=x8
 | Part | Where | What |
 |---|---|---|
 | `update-list.sh` | laptop | Installed core/extra packages that are not in any CachyOS repo, scored by installed native (ELF) code per pkgbase (any native code; `MIN_KIB` optional threshold), minus `exclude.txt` → `packages.txt`, commit + push |
-| `plan` job | daily (04:23 UTC) | Compares Arch's current version (core/extra db, never testing) per pkgbase with `state.txt` (Arch version each build came from; equality check) |
+| `plan` job | hourly (:53) + daily 04:23 UTC | Compares Arch's current version (core/extra db, never testing) per pkgbase with `state.txt` (Arch version each build came from; equality check) |
 | `prune` job | when outdated | **Removes outdated packages immediately** so pacman falls back to Arch, never stays on a stale build |
-| `build` job | per pkgbase | Official PKGBUILD at the Arch release tag in a fresh `archlinux:base-devel` container (deps only from Arch). Only `-march=x86-64-v3` (C/C++), `-C target-cpu=x86-64-v3` (Rust), `GOAMD64=v3` are changed; Arch's `-O2` etc. stay. pkgrel `N`→`N.1`, `N.M`→`N.(M+1)` (as ALHP). `--nocheck --skippgpcheck` (sources still verified by the PKGBUILD checksums). No secrets in this job |
-| `publish` job | after builds | Signs packages, uploads packages first and db last, deletes orphan assets, records failed builds in `state.txt` (retried only on the next Arch version) |
-| `keepalive` job | daily | Empty commit after 40 days without activity (GitHub disables cron workflows after 60 days) |
+| `build` job | per pkgbase | Official PKGBUILD at the Arch release tag in a fresh `ghcr.io/archlinux/archlinux:base-devel` container (deps only from Arch; per-pkgbase build fixes and test/doc switches in `buildopts.conf`). Only `-march=x86-64-v3` (C/C++), `-C target-cpu=x86-64-v3` (Rust), `GOAMD64=v3` are changed; Arch's `-O2` etc. stay. pkgrel `N`→`N.1`, `N.M`→`N.(M+1)` (as ALHP). `--nocheck --skippgpcheck` (sources still verified by the PKGBUILD checksums). No secrets in this job |
+| `publish` job | after builds | Signs packages, uploads packages first and db last, deletes orphan assets, records failed builds in `state.txt` (retried on the next Arch version, daily at 04:23 UTC, on push and on manual runs) |
+| `keepalive` job | every run | Empty commit after 40 days without activity (GitHub disables cron workflows after 60 days) |
 
 Split packages (e.g. `systemd`, `systemd-libs`) are always built, published and removed together (per pkgbase).
 

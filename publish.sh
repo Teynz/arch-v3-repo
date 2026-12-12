@@ -4,7 +4,7 @@
 # 1. Removes all packages of the pkgbases in $CHANGED (outdated or dropped) from
 #    db + state, so pacman falls back to Arch at once (PRUNE=1 runs before builds).
 # 2. Adds builds from ./pkgs/pkg-<base>/; bases in $NEED without a build are
-#    recorded as failed for that Arch version (not retried until Arch updates).
+#    recorded as failed for that Arch version (retried daily, on push and on manual runs; never on hourly runs).
 # Upload order: packages + signatures, then state, then db; orphans deleted last.
 set -euo pipefail
 R=arch-v3 T=repo

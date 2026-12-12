@@ -1,11 +1,14 @@
 name: build
 on:
   schedule:
-    - cron: "23 4 * * *"   # daily 04:23 UTC: prune outdated packages, then rebuild
-  workflow_dispatch:
-  push:
+    # hourly: an Arch update removes our older build within ~1 h (pacman falls back to Arch), then rebuilds;
+    # daily 04:23 UTC also retries builds that failed for the current Arch version (transient errors)
+    - cron: "53 * * * *"
+    - cron: "23 4 * * *"
+  workflow_dispatch:   # manual run: also retries failed builds
+  push:                # build fixes: also retry failed builds
     branches: [main]
-    paths: [packages.txt, build.sh, publish.sh, .github/workflows/build.yml]
+    paths: [packages.txt, build.sh, buildopts.conf, publish.sh, .github/workflows/build.yml]
 
 concurrency:
   group: repo
@@ -29,7 +32,7 @@ jobs:
 
   plan:
     runs-on: ubuntu-latest
-    container: archlinux:base
+    container: ghcr.io/archlinux/archlinux:base   # not Docker Hub: anonymous pulls get rate-limited
     permissions:
       contents: read
     outputs:
@@ -38,6 +41,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: plan
+        env:   # retry builds that failed for the current Arch version? (not on hourly runs)
+          RETRY: ${{ (github.event_name != 'schedule' || github.event.schedule == '23 4 * * *') && '1' || '' }}
         run: |
           pacman -Syu --noconfirm --needed jq
           # Arch (core/extra sync dbs, never testing): pkgbase -> version
@@ -56,7 +61,7 @@ jobs:
             v=${arch[$b]:-}; [ -n "$v" ] || { echo "::warning::$b not in Arch core/extra"; continue; }
             [ "${ok[$b]:-}" = "$v" ] && continue
             [ -n "${ok[$b]:-}" ] && changed+=("$b")   # outdated: prune now
-            [ "${failed[$b]:-}" = "$v" ] && { echo "skip $b $v (failed before)"; continue; }
+            [ "${failed[$b]:-}" = "$v" ] && [ -z "$RETRY" ] && { echo "skip $b $v (failed before)"; continue; }
             need+=("$(jq -nc --arg b "$b" --arg v "$v" '{base:$b, ver:$v, tag:($v | gsub(":"; "-"))}')"); changed+=("$b")
           done
           for b in "${!ok[@]}"; do grep -qx "$b" <<<"$want" || changed+=("$b"); done   # dropped from list
@@ -68,7 +73,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.changed != '[]'
     runs-on: ubuntu-latest
-    container: archlinux:base
+    container: ghcr.io/archlinux/archlinux:base
     permissions:
       contents: write
     steps:
@@ -84,7 +89,7 @@ jobs:
     needs: [plan, prune]
     if: always() && needs.plan.outputs.need != '[]' && needs.prune.result == 'success'
     runs-on: ubuntu-latest
-    container: archlinux:base-devel
+    container: ghcr.io/archlinux/archlinux:base-devel
     permissions:
       contents: read
     timeout-minutes: 300
@@ -107,7 +112,7 @@ jobs:
     needs: [plan, build]
     if: always() && needs.plan.outputs.need != '[]' && needs.build.result != 'skipped'
     runs-on: ubuntu-latest
-    container: archlinux:base
+    container: ghcr.io/archlinux/archlinux:base
     permissions:
       contents: write
       actions: read
