@@ -5,6 +5,7 @@
 #    db + state, so pacman falls back to Arch at once (PRUNE=1 runs before builds).
 # 2. Adds builds from ./pkgs/pkg-<base>/; bases in $NEED without a build are
 #    recorded as failed for that Arch version (retried once per UTC day, and on push/manual runs).
+#    Only a failure of a pkgbase whose previous state was not "failed" turns the run red (failures.txt).
 # Upload order: packages + signatures, then state, then db; orphans deleted last.
 set -euo pipefail
 R=arch-v3 T=repo
@@ -27,6 +28,8 @@ fetch() {   # 0 = downloaded, 1 = asset absent, download error = abort
   gh release download "$T" -p "$1" || { echo "download of $1 failed" >&2; exit 1; }
 }
 fetch state.txt || touch state.txt
+declare -A prev=(); while read -r b _ s _; do [[ $b == \#* ]] || prev[$b]=$s; done < state.txt
+: > ../failures.txt   # "<pkgbase> <version> new|known"; the workflow turns red only for "new"
 awk 'FILENAME == ARGV[1] { c[$1] = 1; next } !($1 in c)' changed.txt state.txt > state.new
 
 if fetch "$R.db" && fetch "$R.files"; then
@@ -55,6 +58,7 @@ if [ -z "${PRUNE:-}" ]; then
       echo "$b $v ok" >> state.new
     else
       echo "$b $v failed $(date -u +%F)" >> state.new   # date: plan retries once per UTC day
+      [ "${prev[$b]:-}" = failed ] && echo "$b $v known" >> ../failures.txt || echo "$b $v new" >> ../failures.txt
     fi
   done < <(jq -r '.[] | "\(.base) \(.ver)"' <<<"$NEED")
   (( ${#new[@]} )) && repo-add "$R.db.tar.zst" "${new[@]}"

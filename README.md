@@ -42,7 +42,7 @@ Comment out `[arch-v3]` in `/etc/pacman.conf`, then `sudo pacman -Syuu` (goes ba
 ## Security notes
 
 - Whoever controls this GitHub account or the signing key gets root on the client: 2FA on, only first-party actions pinned to SHAs, minimal per-job permissions, key only in `prune`/`publish`.
-- Failed builds: GitHub mails the account on failed scheduled runs (keep that notification on).
+- Failed builds: a run turns red (GitHub mails the account) only for a **new** failure, i.e. a pkgbase that built before or is new; known failures are retried once per UTC day and listed in the run summary as warnings. Plan/prune/publish errors always turn the run red. Keep the notification on.
 
 ## Known limits
 

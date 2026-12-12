@@ -104,6 +104,7 @@ jobs:
       matrix:
         pkg: ${{ fromJSON(needs.plan.outputs.need) }}
     name: build ${{ matrix.pkg.base }}
+    continue-on-error: true   # a failed build alone does not turn the run red; publish decides (new failures only)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: ./build.sh "${{ matrix.pkg.base }}" "${{ matrix.pkg.tag }}"
@@ -134,3 +135,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CHANGED: ${{ needs.plan.outputs.changed }}
           NEED: ${{ needs.plan.outputs.need }}
+      - name: report build failures (red only for new ones)
+        run: |
+          [ -s failures.txt ] || exit 0
+          { echo "### Build failures"; echo; echo "| pkgbase | Arch version | status |"; echo "|---|---|---|"
+            while read -r b v s; do echo "| $b | $v | $s |"; done < failures.txt; } >> "$GITHUB_STEP_SUMMARY"
+          while read -r b v s; do
+            [ "$s" = new ] && echo "::error::$b $v failed to build (new failure)" || echo "::warning::$b $v still fails (known)"
+          done < failures.txt
+          ! grep -q ' new$' failures.txt
