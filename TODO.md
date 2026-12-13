@@ -52,3 +52,7 @@ Goal: no package built with the v3 flags may crash at runtime; test it BEFORE th
 - Step 1 (small): remove `--nocheck` from `build.sh` (`makepkg -s --noconfirm --nocheck …`) and add a per-package opt-out as a new `buildopts.conf` tool
   `nocheck <reason>` next to `deps`/`makepkg`. Step 2: revisit the existing `-Dtests=disabled/false/no` entries in `buildopts.conf`
   (pipewire, tinysparql, networkmanager, spice-gtk, colord): they switch the upstream tests off at build time, so `check()` has nothing to run there.
+- Decision (Paul 2026-12-13): ALL official tests always run; only a tested package may be published. 12 pkgbases currently disable tests in `buildopts.conf`
+  (pipewire, tinysparql, networkmanager, spice-gtk, colord, librist, pygobject, spice, mbedtls, nextcloud-client, qcoro, libjpeg-turbo);
+  apply `enable-tests-buildopts.py` (strict regex, aborts if a flag is not found exactly once; keeps pipewire `-Dexamples`, qcoro `-DQCORO_BUILD_EXAMPLES`) together
+  with the `--nocheck` removal in ONE change, then update the stale `--nocheck` comment in `buildopts.conf` (line ~36).
