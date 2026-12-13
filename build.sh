@@ -17,6 +17,9 @@ echo 'Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/bin/sit
 cat > /etc/makepkg.conf.d/zz-v3.conf <<'EOF'
 CFLAGS="${CFLAGS/-march=x86-64 /-march=x86-64-v3 }"
 CXXFLAGS="${CXXFLAGS/-march=x86-64 /-march=x86-64-v3 }"
+# later flags win over Arch's -O2 / -mtune=generic / -fno-omit-*frame-pointer
+CFLAGS+=" -O3 -mtune=znver3 -fomit-frame-pointer -momit-leaf-frame-pointer"
+CXXFLAGS+=" -O3 -mtune=znver3 -fomit-frame-pointer -momit-leaf-frame-pointer"
 RUSTFLAGS+=" -C target-cpu=x86-64-v3"
 MAKEFLAGS="-j$(nproc)"
 OPTIONS=("${OPTIONS[@]/#debug/!debug}")
@@ -26,7 +29,7 @@ BUILDDIR=/home/builder/build   # outside the packaging git clone, else `git appl
 EOF
 # fail loudly if the flag substitution stopped matching Arch's makepkg.conf
 bash -c 'source /etc/makepkg.conf; for f in /etc/makepkg.conf.d/*.conf; do source "$f"; done
-         echo "CFLAGS=$CFLAGS"; [[ $CFLAGS == *-march=x86-64-v3* && $CXXFLAGS == *-march=x86-64-v3* ]]'
+         echo "CFLAGS=$CFLAGS"; [[ $CFLAGS == *-march=x86-64-v3* && $CXXFLAGS == *-march=x86-64-v3* && $CFLAGS == *-O3\ * && $CXXFLAGS == *-mtune=znver3* ]]'
 
 # GitLab project name: subset of devtools' mapping ('+' -> 'plus', reserved 'tree' -> 'unix-tree');
 # names like 'a+b' map differently in devtools (none in packages.txt)
