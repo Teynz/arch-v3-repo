@@ -49,3 +49,6 @@ Goal: no package built with the v3 flags may crash at runtime; test it BEFORE th
   per-package allowlist in `buildopts.conf` with a reason (like `exclude.txt`).
 - Watch: build time against the 6 h GitHub job limit, tests needing network/GPU/display, and tests that are known to fail upstream on Arch too
   (compare against a non-v3 baseline before blaming the flags).
+- Step 1 (small): remove `--nocheck` from `build.sh` (`makepkg -s --noconfirm --nocheck …`) and add a per-package opt-out as a new `buildopts.conf` tool
+  `nocheck <reason>` next to `deps`/`makepkg`. Step 2: revisit the existing `-Dtests=disabled/false/no` entries in `buildopts.conf`
+  (pipewire, tinysparql, networkmanager, spice-gtk, colord): they switch the upstream tests off at build time, so `check()` has nothing to run there.
