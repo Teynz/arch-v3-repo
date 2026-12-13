@@ -10,7 +10,7 @@
 # 2. Publish (PRUNE empty): adds verified builds from ../pkgs/pkg-<base>/ (replacing old subpackages
 #    of each succeeded pkgbase); failed builds keep any still-valid (<= 7d) ok build intact and record
 #    a failed entry (retried once per UTC day and on push/manual runs).
-# Upload order: packages + signatures, then state + sig, then files + sig, then db + sig;
+# Upload order: packages + signatures, then files + sig, then db + sig, then state + sig;
 # replaced/removed package assets are retained for GRACE_SECONDS (default 24h) before deletion.
 set -euo pipefail
 R=arch-v3 T=repo
@@ -20,6 +20,7 @@ GRACE_SECONDS=${GRACE_SECONDS:-86400}
 STALE=${STALE:-[]}
 DROP=${DROP:-[]}
 NEED=${NEED:-[]}
+[ -n "${NEED_PKGS:-}" ] || NEED_PKGS='{}'
 
 if [ -z "${SKIP_PACMAN_INSTALL:-}" ]; then
   pacman -Syu --noconfirm --needed github-cli jq
@@ -107,6 +108,8 @@ fetch() {   # 0 = downloaded, 1 = asset absent, download error = abort
 if fetch state.txt; then
   if fetch state.txt.sig; then
     verify_sig state.txt.sig state.txt || { echo "ERROR: state.txt signature invalid" >&2; exit 1; }
+  elif grep -Eq '^# (generated|grace) | ok [0-9]+' state.txt; then
+    echo "ERROR: missing state.txt.sig for signed-format state.txt" >&2; exit 1
   fi
 else
   : > state.txt
@@ -115,22 +118,32 @@ fi
 declare -A prev_ok=() prev_outdated=() prev_fail=() prev_fdate=() had_fail=() grace=()
 while IFS= read -r line || [ -n "$line" ]; do
   [ -n "$line" ] || continue
-  if [[ $line =~ ^#\ grace\ ([^[:space:]]+)\ ([0-9]+)$ ]]; then
+  if [[ $line =~ ^#\ grace\ ([A-Za-z0-9@_+][A-Za-z0-9@._+:-]*)\ ([0-9]+)$ ]]; then
     grace[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
     continue
   fi
+  if [[ $line == '# grace '* ]]; then
+    echo "ERROR: malformed grace line in state.txt: $line" >&2; exit 1
+  fi
   [[ $line == \#* ]] && continue
-  read -r b v s d _ <<<"$line"
-  [ -n "${b:-}" ] && [ -n "${v:-}" ] && [ -n "${s:-}" ] || continue
+  read -r b v s d extra <<<"$line"
+  if [ -z "${b:-}" ] || [ -z "${v:-}" ] || [ -z "${s:-}" ] || [ -n "${extra:-}" ]; then
+    echo "ERROR: malformed state.txt line: $line" >&2; exit 1
+  fi
+  [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgbase '$b' in state.txt" >&2; exit 1; }
+  [[ $v =~ ^[A-Za-z0-9._+~:@-]+$ ]] || { echo "ERROR: unsafe pkgver '$v' in state.txt" >&2; exit 1; }
   if [ "$s" = ok ]; then
     prev_ok[$b]=$v
-    if [[ ${d:-} =~ ^[0-9]+$ ]]; then
+    if [ -n "${d:-}" ]; then
+      [[ $d =~ ^[0-9]+$ ]] || { echo "ERROR: invalid outdated timestamp '$d' in state.txt" >&2; exit 1; }
       prev_outdated[$b]=$d
     fi
   elif [ "$s" = failed ]; then
     prev_fail[$b]=$v
     prev_fdate[$b]=${d:-}
     had_fail[$b]=1
+  else
+    echo "ERROR: invalid status '$s' in state.txt" >&2; exit 1
   fi
 done < state.txt
 
@@ -163,11 +176,13 @@ jq -r '.[]' <<<"$DROP" > "$tmp/drop.txt"
 
 while IFS= read -r b || [ -n "$b" ]; do
   [ -n "$b" ] || continue
+  [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe STALE pkgbase '$b'" >&2; exit 1; }
   unset "prev_ok[$b]" "prev_outdated[$b]"
 done < "$tmp/stale.txt"
 
 while IFS= read -r b || [ -n "$b" ]; do
   [ -n "$b" ] || continue
+  [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe DROP pkgbase '$b'" >&2; exit 1; }
   unset "prev_ok[$b]" "prev_outdated[$b]" "prev_fail[$b]" "prev_fdate[$b]"
 done < "$tmp/drop.txt"
 
@@ -176,18 +191,20 @@ if (( have_db == 1 )) && [ -s "$tmp/stale.txt" ]; then
   mapfile -t old_pkgs < "$tmp/old_pkgs.txt"
   if (( ${#old_pkgs[@]} )); then
     for pn in "${old_pkgs[@]}"; do
-      [[ $pn =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgname '$pn'" >&2; exit 1; }
+      [[ $pn =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgname '$pn'" >&2; exit 1; }
     done
-    repo-remove -- "$R.db.tar.zst" "${old_pkgs[@]}"
+    repo-remove "$R.db.tar.zst" "${old_pkgs[@]}"
     db_changed=1
   fi
 fi
 
-if [ "${OUTDATED+set}" = set ]; then
+if [ -n "${OUTDATED:-}" ]; then
   jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<<"$OUTDATED" > "$tmp/outdated.tsv"
   declare -A outdated_map=()
   while IFS=$'\t' read -r b ts; do
     [ -n "$b" ] || continue
+    [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe OUTDATED pkgbase '$b'" >&2; exit 1; }
+    [[ $ts =~ ^[0-9]+$ ]] || { echo "ERROR: invalid OUTDATED timestamp '$ts' for '$b'" >&2; exit 1; }
     outdated_map[$b]=$ts
   done < "$tmp/outdated.tsv"
   for b in "${!prev_ok[@]}"; do
@@ -200,13 +217,30 @@ if [ "${OUTDATED+set}" = set ]; then
 fi
 
 new=()
+verified_srcs=()
+verified_dests=()
 replaced_bases=()
+declare -A seen_dest=()
 if [ -z "${PRUNE:-}" ]; then
   jq -r '.[] | "\(.base)\t\(.ver)"' <<<"$NEED" > "$tmp/need.tsv"
+  jq -r 'to_entries[] | .key as $b | .value | to_entries[] | "\($b)\t\(.key)\t\(.value)"' <<<"$NEED_PKGS" > "$tmp/need_pkgs.tsv"
+  declare -A exp_sub_ver=() exp_pkg_cnt=()
+  while IFS=$'\t' read -r eb epn epv; do
+    [ -n "$eb" ] || continue
+    [[ $eb =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe NEED_PKGS pkgbase '$eb'" >&2; exit 1; }
+    [[ $epn =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe NEED_PKGS pkgname '$epn'" >&2; exit 1; }
+    [[ $epv =~ ^([0-9]+:)?[A-Za-z0-9._+~]+-[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: unsafe NEED_PKGS pkgver '$epv'" >&2; exit 1; }
+    exp_sub_ver["$eb/$epn"]=$epv
+    exp_pkg_cnt[$eb]=$(( ${exp_pkg_cnt[$eb]:-0} + 1 ))
+  done < "$tmp/need_pkgs.tsv"
+
+  declare -A succeeded_ver=()
+  failed_lines=()
   while IFS=$'\t' read -r b v; do
     [ -n "$b" ] || continue
-    exp_ver=$(v3_version "$v") || { echo "ERROR: cannot compute v3_version for $b $v" >&2; exit 1; }
-    exp_rel=${exp_ver##*-}
+    [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe NEED pkgbase '$b'" >&2; exit 1; }
+    [[ $v =~ ^([0-9]+:)?[A-Za-z0-9._+~]+-[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: unsafe NEED pkgver '$v'" >&2; exit 1; }
+    (( ${exp_pkg_cnt[$b]:-0} > 0 )) || { echo "ERROR: missing NEED_PKGS allow-list for $b" >&2; exit 1; }
     art_dir="../pkgs/pkg-$b"
     files=()
     if [ -d "$art_dir" ]; then
@@ -215,10 +249,10 @@ if [ -z "${PRUNE:-}" ]; then
       done < <(find "$art_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -print0 | sort -z)
     fi
     if (( ${#files[@]} )); then
-      base_matched=0
+      declare -A seen_pn=()
       for f in "${files[@]}"; do
         raw_n=$(basename -- "$f")
-        if [[ ! $raw_n =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+:-]*\.pkg\.tar\.zst$ ]]; then
+        if [[ ! $raw_n =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+:-]*\.pkg\.tar\.zst$ ]]; then
           echo "ERROR: unsafe package filename '$raw_n' for $b" >&2; exit 1
         fi
         pkginfo=$(extract_pkginfo "$f")
@@ -228,29 +262,53 @@ if [ -z "${PRUNE:-}" ]; then
         if [ -z "$pb" ] || [ "$pb" != "$b" ]; then
           echo "ERROR: artifact '$raw_n' in pkg-$b has pkgbase='$pb' (expected '$b')" >&2; exit 1
         fi
-        if [[ ! $pn =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]]; then
+        if [[ ! $pn =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$ ]]; then
           echo "ERROR: unsafe pkgname '$pn' in '$raw_n'" >&2; exit 1
         fi
-        if [ "$pn" = "$b" ] && [ "$pv" != "$exp_ver" ]; then
-          echo "ERROR: artifact '$raw_n' has pkgver='$pv' (expected '$exp_ver')" >&2; exit 1
+        exp_arch_v=${exp_sub_ver["$b/$pn"]:-}
+        if [ -z "$exp_arch_v" ]; then
+          echo "ERROR: unexpected pkgname '$pn' in pkg-$b (not in Arch pkgbase '$b')" >&2; exit 1
         fi
-        if [ "$pv" = "$exp_ver" ]; then
-          base_matched=1
-        elif [ "${pv##*-}" != "$exp_rel" ]; then
-          echo "ERROR: split artifact '$raw_n' has pkgver='$pv' (expected pkgrel '$exp_rel')" >&2; exit 1
+        if [ -n "${seen_pn[$pn]:-}" ]; then
+          echo "ERROR: duplicate pkgname '$pn' in pkg-$b" >&2; exit 1
+        fi
+        seen_pn[$pn]=1
+        exp_sub_v3=$(v3_version "$exp_arch_v") || { echo "ERROR: cannot compute v3_version for $pn $exp_arch_v" >&2; exit 1; }
+        if [ "$pv" != "$exp_sub_v3" ]; then
+          echo "ERROR: artifact '$raw_n' ($pn) has pkgver='$pv' (expected '$exp_sub_v3')" >&2; exit 1
         fi
         n=${raw_n//:/.}
-        cp -- "$f" "$n"
-        sign "$n"
-        new+=("$n")
+        if [ -n "${seen_dest[$n]:-}" ]; then
+          echo "ERROR: duplicate destination filename '$n'" >&2; exit 1
+        fi
+        seen_dest[$n]=1
+        verified_srcs+=("$f")
+        verified_dests+=("$n")
       done
-      if (( base_matched == 0 )); then
-        echo "ERROR: no artifact in pkg-$b matched expected pkgver '$exp_ver'" >&2; exit 1
+      if (( ${#seen_pn[@]} != ${exp_pkg_cnt[$b]} )); then
+        echo "ERROR: pkg-$b produced ${#seen_pn[@]} subpackages, expected ${exp_pkg_cnt[$b]}" >&2; exit 1
       fi
+      unset seen_pn
       replaced_bases+=("$b")
-      prev_ok[$b]=$v
-      unset "prev_outdated[$b]" "prev_fail[$b]" "prev_fdate[$b]"
+      succeeded_ver[$b]=$v
     else
+      failed_lines+=("$b"$'\t'"$v")
+    fi
+  done < "$tmp/need.tsv"
+
+  # Only copy and sign after every artifact passes verification.
+  for (( i=0; i < ${#verified_srcs[@]}; i++ )); do
+    cp -- "${verified_srcs[$i]}" "${verified_dests[$i]}"
+    sign "${verified_dests[$i]}"
+    new+=("${verified_dests[$i]}")
+  done
+  for b in "${!succeeded_ver[@]}"; do
+    prev_ok[$b]=${succeeded_ver[$b]}
+    unset "prev_outdated[$b]" "prev_fail[$b]" "prev_fdate[$b]"
+  done
+  if (( ${#failed_lines[@]} )); then
+    for fl in "${failed_lines[@]}"; do
+      IFS=$'\t' read -r b v <<<"$fl"
       prev_fail[$b]=$v
       prev_fdate[$b]=$TODAY
       if [ -n "${had_fail[$b]:-}" ]; then
@@ -258,8 +316,8 @@ if [ -z "${PRUNE:-}" ]; then
       else
         echo "$b $v new" >> ../failures.txt
       fi
-    fi
-  done < "$tmp/need.tsv"
+    done
+  fi
 
   if (( ${#replaced_bases[@]} )) && (( have_db == 1 )); then
     printf '%s\n' "${replaced_bases[@]}" > "$tmp/replaced.txt"
@@ -267,14 +325,14 @@ if [ -z "${PRUNE:-}" ]; then
     mapfile -t repl_pkgs < "$tmp/repl_pkgs.txt"
     if (( ${#repl_pkgs[@]} )); then
       for pn in "${repl_pkgs[@]}"; do
-        [[ $pn =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgname '$pn'" >&2; exit 1; }
+        [[ $pn =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgname '$pn'" >&2; exit 1; }
       done
-      repo-remove -- "$R.db.tar.zst" "${repl_pkgs[@]}"
+      repo-remove "$R.db.tar.zst" "${repl_pkgs[@]}"
       db_changed=1
     fi
   fi
   if (( ${#new[@]} )); then
-    repo-add -- "$R.db.tar.zst" "${new[@]}"
+    repo-add "$R.db.tar.zst" "${new[@]}"
     db_changed=1
   fi
 fi
@@ -355,7 +413,6 @@ if (( ${#new[@]} )); then
   for n in "${new[@]}"; do sigs+=("$n.sig"); done
   gh release upload "$T" --clobber "${new[@]}" "${sigs[@]}"
 fi
-gh release upload "$T" --clobber state.txt state.txt.sig
 
 if (( db_changed == 1 )) && [ -f "$R.db.tar.zst" ]; then
   rm -f "$R.db" "$R.db.sig" "$R.files" "$R.files.sig"
@@ -364,8 +421,10 @@ if (( db_changed == 1 )) && [ -f "$R.db.tar.zst" ]; then
   sign "$R.db"
   sign "$R.files"
   gh release upload "$T" --clobber "$R.files" "$R.files.sig"
-  gh release upload "$T" --clobber "$R.db" "$R.db.sig"   # db last
+  gh release upload "$T" --clobber "$R.db" "$R.db.sig"
 fi
+
+gh release upload "$T" --clobber state.txt state.txt.sig   # state last: db failure never advances state
 
 if (( ${#to_delete[@]} )); then
   printf '%s\n' "${to_delete[@]}" | sort | while IFS= read -r a; do

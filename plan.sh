@@ -44,20 +44,29 @@ for r in core extra; do
 done
 
 awk '
+  function fail(msg) {
+    print "ERROR: " msg > "/dev/stderr"
+    err = 1
+    exit 2
+  }
   function record(n, b, v) {
     if (n == "" || v == "") return
     if (b == "") b = n
+    if (n !~ /^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$/) fail("unsafe Arch pkgname: " n)
+    if (b !~ /^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$/) fail("unsafe Arch pkgbase: " b)
+    if (v !~ /^[A-Za-z0-9._+~:@-]+$/) fail("unsafe Arch pkgver: " v)
     bases[b] = 1
     if (!((b SUBSEP n) in seen_name)) {
       seen_name[b SUBSEP n] = 1
       nlist[b] = (nlist[b] == "" ? n : nlist[b] " " n)
+      pvlist[b] = (pvlist[b] == "" ? n "=" v : pvlist[b] " " n "=" v)
     }
     if (!((b SUBSEP v) in seen_ver)) {
       seen_ver[b SUBSEP v] = 1
       vlist[b] = (vlist[b] == "" ? v : vlist[b] " " v)
     }
     vcount[b SUBSEP v]++
-    if (n == b) exact[b] = v
+    if (n == b && !(b in exact)) exact[b] = v
   }
   function flush() {
     record(name, base, ver)
@@ -75,6 +84,7 @@ awk '
     key = ""
   }
   END {
+    if (err) exit 2
     flush()
     for (b in bases) {
       if (b in exact) {
@@ -89,16 +99,17 @@ awk '
           }
         }
       }
-      print b "\t" chosen "\t" nlist[b]
+      print b "\t" chosen "\t" nlist[b] "\t" pvlist[b]
     }
   }
 ' "$tmpdir/arch-core.desc" "$tmpdir/arch-extra.desc" > "$tmpdir/arch.tsv"
 
-declare -A arch=() arch_names=()
-while IFS=$'\t' read -r b v ns; do
+declare -A arch=() arch_names=() arch_pkgvers=()
+while IFS=$'\t' read -r b v ns pvs; do
   [ -n "$b" ] || continue
   arch[$b]=$v
   arch_names[$b]=$ns
+  arch_pkgvers[$b]=$pvs
 done < "$tmpdir/arch.tsv"
 (( ${#arch[@]} > 0 )) || { echo "ERROR: Arch dbs yielded 0 packages" >&2; exit 1; }
 
@@ -120,21 +131,23 @@ for spec in "${CACHY_REPOS[@]}"; do
   archdir=${spec#*:}
   if [ -n "${CACHY_DB_DIR:-}" ]; then
     db="$CACHY_DB_DIR/$repo.db"
+    extract_descs "$db" > "$tmpdir/cachy-$repo.desc"
   else
     db="$tmpdir/$repo.db"
     ok_dl=0
     for mirror in "${CACHY_MIRRORS[@]}"; do
-      if curl -fsSL --max-time 60 --retry 2 --retry-delay 5 -o "$db" "$mirror/$archdir/$repo/$repo.db"; then
+      if curl -fsSL --max-time 60 --retry 2 --retry-delay 5 -o "$db" "$mirror/$archdir/$repo/$repo.db" \
+         && extract_descs "$db" > "$tmpdir/cachy-$repo.desc"; then
         ok_dl=1
         break
       fi
     done
-    (( ok_dl == 1 )) || { echo "ERROR: failed to download CachyOS db $repo (failing closed)" >&2; exit 1; }
+    (( ok_dl == 1 )) || { echo "ERROR: failed to download/parse CachyOS db $repo (failing closed)" >&2; exit 1; }
   fi
-  extract_descs "$db" > "$tmpdir/cachy-$repo.desc"
   cnt=0
   while IFS= read -r n; do
     [ -n "$n" ] || continue
+    [[ $n =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe CachyOS pkgname '$n' in $repo" >&2; exit 1; }
     cachy[$n]=1
     cnt=$((cnt + 1))
   done < <(awk '
@@ -181,31 +194,42 @@ while IFS= read -r line || [ -n "$line" ]; do
     continue
   fi
   [[ $line == \#* ]] && continue
-  read -r b v s d _ <<<"$line"
-  [ -n "${b:-}" ] && [ -n "${v:-}" ] && [ -n "${s:-}" ] || continue
+  read -r b v s d extra <<<"$line"
+  if [ -z "${b:-}" ] || [ -z "${v:-}" ] || [ -z "${s:-}" ] || [ -n "${extra:-}" ]; then
+    echo "ERROR: malformed state.txt line: $line" >&2; exit 1
+  fi
+  [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgbase '$b' in state.txt" >&2; exit 1; }
+  [[ $v =~ ^[A-Za-z0-9._+~:@-]+$ ]] || { echo "ERROR: unsafe pkgver '$v' in state.txt" >&2; exit 1; }
   if [ "$s" = ok ]; then
     ok[$b]=$v
-    if [[ ${d:-} =~ ^[0-9]+$ ]]; then
+    if [ -n "${d:-}" ]; then
+      [[ $d =~ ^[0-9]+$ ]] || { echo "ERROR: invalid outdated timestamp '$d' in state.txt" >&2; exit 1; }
       outdated[$b]=$d
     fi
   elif [ "$s" = failed ]; then
     failed[$b]=$v
     fdate[$b]=${d:-}
+  else
+    echo "ERROR: invalid status '$s' in state.txt" >&2; exit 1
   fi
 done < "$state_file"
 
 # 4. Plan rebuilds, prunes, drops, and outdated_since updates.
+[ -f "$PACKAGES_FILE" ] || { echo "ERROR: missing $PACKAGES_FILE" >&2; exit 1; }
 declare -A want_map=()
 want=()
 while IFS= read -r b; do
   [ -n "$b" ] || continue
+  [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgbase '$b' in $PACKAGES_FILE" >&2; exit 1; }
   want_map[$b]=1
   want+=("$b")
 done < <(grep -Ev '^[[:space:]]*(#|$)' "$PACKAGES_FILE" | sort -u || true)
 
 in_cachy() {
   local b=$1 n
-  for n in ${arch_names[$b]:-}; do
+  local -a ns=()
+  read -ra ns <<<"${arch_names[$b]:-}"
+  for n in "${ns[@]}"; do
     if [ -n "${cachy[$n]:-}" ]; then
       return 0
     fi
@@ -214,6 +238,7 @@ in_cachy() {
 }
 
 need=()
+need_pkg_lines=()
 stale=()
 drop=()
 declare -A new_outdated=()
@@ -247,7 +272,7 @@ for b in "${want[@]}"; do
 
   if [ -n "${ok[$b]:-}" ]; then
     since=${outdated[$b]:-}
-    if [ -z "$since" ]; then
+    if [ -z "$since" ] || (( since > NOW )); then
       since=$NOW
       outdated_changed=1
     fi
@@ -265,6 +290,15 @@ for b in "${want[@]}"; do
     continue
   fi
 
+  [[ $v =~ ^([0-9]+:)?[A-Za-z0-9._+~]+-[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: unsupported Arch pkgver '$v' for $b" >&2; exit 1; }
+  read -ra pvs <<<"${arch_pkgvers[$b]:-}"
+  (( ${#pvs[@]} > 0 )) || { echo "ERROR: no Arch subpackages recorded for $b" >&2; exit 1; }
+  for pv_pair in "${pvs[@]}"; do
+    pn=${pv_pair%%=*}
+    pv=${pv_pair#*=}
+    [[ $pv =~ ^([0-9]+:)?[A-Za-z0-9._+~]+-[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: unsupported Arch pkgver '$pv' for $b/$pn" >&2; exit 1; }
+    need_pkg_lines+=("$b"$'\t'"$pn"$'\t'"$pv")
+  done
   need+=("$(jq -nc --arg b "$b" --arg v "$v" '{base:$b, ver:$v, tag:($v | gsub(":"; "-"))}')")
 done
 fi
@@ -299,6 +333,12 @@ else
   need_json='[]'
 fi
 
+if (( ${#need_pkg_lines[@]} )); then
+  need_pkgs_json=$(printf '%s\n' "${need_pkg_lines[@]}" | sort | jq -Rsc 'reduce (split("\n")[] | select(length > 0) | split("\t")) as $r ({}; .[$r[0]][$r[1]] = $r[2])')
+else
+  need_pkgs_json='{}'
+fi
+
 if (( ${#stale[@]} )); then
   stale_json=$(printf '%s\n' "${stale[@]}" | jq -Rsc 'split("\n") | map(select(length > 0)) | unique')
 else
@@ -323,6 +363,7 @@ fi
 
 {
   echo "need=$need_json"
+  echo "need_pkgs=$need_pkgs_json"
   echo "stale=$stale_json"
   echo "drop=$drop_json"
   echo "outdated=$outdated_json"

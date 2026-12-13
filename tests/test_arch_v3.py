@@ -213,12 +213,25 @@ elif expr == 'split("\\n") | map(select(length > 0) | split("\\t") | {key: .[0],
             k, v = line.split("\t", 1)
             out[k] = int(v)
     dump_json(out)
+elif expr == 'reduce (split("\\n")[] | select(length > 0) | split("\\t")) as $r ({}; .[$r[0]][$r[1]] = $r[2])':
+    out = {}
+    for line in sys.stdin.read().split("\n"):
+        if line:
+            b, pn, pv = line.split("\t", 2)
+            out.setdefault(b, {})[pn] = pv
+    dump_json(out)
 elif expr == ".[]" and raw_out:
     for item in json.loads(sys.stdin.read()):
         print(item)
 elif expr == 'to_entries[] | "\\(.key)\\t\\(.value)"' and raw_out:
     for k, v in json.loads(sys.stdin.read()).items():
         print(f"{k}\t{v}")
+elif expr == 'to_entries[] | .key as $b | .value | to_entries[] | "\\($b)\\t\\(.key)\\t\\(.value)"' and raw_out:
+    for b, pkgs in json.loads(sys.stdin.read()).items():
+        if not isinstance(pkgs, dict):
+            sys.exit(5)
+        for pn, pv in pkgs.items():
+            print(f"{b}\t{pn}\t{pv}")
 elif expr == '.[] | "\\(.base)\\t\\(.ver)"' and raw_out:
     for item in json.loads(sys.stdin.read()):
         print(f"{item['base']}\t{item['ver']}")
@@ -319,7 +332,10 @@ REPO_REMOVE_SHIM_CODE = r'''
 import io, sys, tarfile
 from pathlib import Path
 
-args = [a for a in sys.argv[1:] if a != "--"]
+args = sys.argv[1:]
+if not args or args[0].startswith("-") or not args[0].endswith(".db.tar.zst"):
+    sys.stderr.write(f"ERROR: invalid db path {args[0] if args else ''!r}\n")
+    sys.exit(1)
 db_path = Path(args[0])
 drop = set(args[1:])
 files_path = db_path.with_name(db_path.name.replace(".db.", ".files.", 1))
@@ -361,7 +377,10 @@ REPO_ADD_SHIM_CODE = r'''
 import io, sys, tarfile
 from pathlib import Path
 
-args = [a for a in sys.argv[1:] if a != "--"]
+args = sys.argv[1:]
+if not args or args[0].startswith("-") or not args[0].endswith(".db.tar.zst"):
+    sys.stderr.write(f"ERROR: invalid db path {args[0] if args else ''!r}\n")
+    sys.exit(1)
 db_path = Path(args[0])
 pkg_files = [Path(x) for x in args[1:]]
 files_path = db_path.with_name(db_path.name.replace(".db.", ".files.", 1))
@@ -444,6 +463,9 @@ class TestVersionComparison(unittest.TestCase):
         self.assertEqual(self.mod.v3_version("1.0-1.0"), "1.0-1.1")
         self.assertIsNone(self.mod.v3_version("1.0"))
         self.assertIsNone(self.mod.v3_version("1.0-1.2.3"))
+        self.assertEqual(self.mod.valid_v3_versions("1.0-1"), ("1.0-1.0", "1.0-1.1"))
+        self.assertEqual(self.mod.valid_v3_versions("1.0-1.1"), ("1.0-1.2",))
+        self.assertEqual(self.mod.valid_v3_versions("1.0"), ())
 
     def test_vercmp_pkgrel_ordering(self):
         vc = self.mod.vercmp
@@ -705,6 +727,53 @@ class TestLocalRoutingAndBoundaries(_LocalFilterBase):
         # ahead (2.0-1.0 > 1.0-1) and local-ahead (no outdated_since for newer local mirror) dropped.
         self.assertEqual(db_pkg_names(out), ["ep-lag", "ep-ok", "pt-lag"])
 
+    def test_legacy_n1_transition_and_point_release_rejection(self):
+        t0 = 1_700_000_000
+        self.set_cachy_dbs()
+        self.set_arch_dbs(
+            core_entries=[
+                {"name": "legacy-ok", "ver": "1.0-1"},
+                {"name": "legacy-lag", "ver": "2.0-1"},
+                {"name": "legacy-collide", "ver": "1.0-1.1"},
+            ],
+            extra_entries=[{"name": "placeholder", "ver": "1.0-1"}],
+        )
+        self.set_remote_signed("arch-v3.db", make_db_tar([
+            {"name": "legacy-ok", "ver": "1.0-1.1"},
+            {"name": "legacy-lag", "ver": "1.0-1.1"},
+            {"name": "legacy-collide", "ver": "1.0-1.1"},
+        ]))
+        state = (
+            f"# generated {t0 + SEVEN_DAYS}\n"
+            f"legacy-ok 1.0-1 ok\n"
+            f"legacy-lag 1.0-1 ok {t0}\n"
+            f"legacy-collide 1.0-1 ok {t0}\n"
+        ).encode("utf-8")
+        self.set_remote_signed("state.txt", state)
+        # Existing N.1 stays usable (exact and <=7d lagged), but N.1 vs Arch N.1 is dropped!
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0 + SEVEN_DAYS)), ["legacy-lag", "legacy-ok"])
+        # Past 7d: legacy-lag also drops
+        state_over = (
+            f"# generated {t0 + SEVEN_DAYS + 1}\n"
+            f"legacy-ok 1.0-1 ok\n"
+            f"legacy-lag 1.0-1 ok {t0}\n"
+        ).encode("utf-8")
+        self.set_remote_signed("state.txt", state_over)
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0 + SEVEN_DAYS + 1)), ["legacy-ok"])
+
+    def test_mismatched_pkgbase_rejected_by_local_filter(self):
+        self.set_cachy_dbs()
+        self.set_arch_dbs(
+            core_entries=[{"name": "systemd", "base": "systemd", "ver": "257-1"}],
+            extra_entries=[{"name": "foo", "base": "foo", "ver": "1.0-1"}],
+        )
+        self.set_remote_signed("arch-v3.db", make_db_tar([
+            {"name": "foo", "base": "foo", "ver": "1.0-1.0"},
+            {"name": "systemd", "base": "foo", "ver": "257-1.0"},
+        ]))
+        # Whole pkgbase 'foo' rejected because systemd's Arch %BASE% != 'foo'
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=1_700_000_000)), [])
+
     def test_http_handler_routing_redirect_head_and_error_preserves_served(self):
         t0 = 1_700_000_000
         self.set_cachy_dbs({"cachyos-v3": [{"name": "cachy-pkg", "ver": "1.0-1"}]})
@@ -826,6 +895,12 @@ class TestLocalFailSafeCorruptMissing(_LocalFilterBase):
         self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
         # 5. state.txt ok_ver does not match v3db build
         self.set_remote_signed("state.txt", f"# generated {t0}\nlagged 1.5-1 ok {t0}\n".encode())
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
+        # 6. Duplicate # generated line rejected
+        self.set_remote_signed("state.txt", f"# generated {t0}\n# generated {t0}\nlagged 1.0-1 ok {t0}\n".encode())
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
+        # 7. Trailing unexpected fields rejected
+        self.set_remote_signed("state.txt", f"# generated {t0}\nlagged 1.0-1 ok {t0} extra\n".encode())
         self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
 
 
@@ -982,8 +1057,36 @@ class TestPlanCachyAndLag(unittest.TestCase):
         res, out = self._run_plan(["linux-tools", "gone-from-arch"], state, now=t0)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(out["need"]), [{"base": "linux-tools", "ver": "6.12-1", "tag": "6.12-1"}])
+        self.assertEqual(
+            json.loads(out["need_pkgs"]),
+            {"linux-tools": {"cpupower": "6.12-1", "perf": "6.12-1", "turbostat": "6.12-1", "usbip": "1:2.0-1"}},
+        )
         self.assertEqual(json.loads(out["stale"]), ["gone-from-arch"])
         self.assertEqual(json.loads(out["drop"]), ["gone-from-arch", "leaked-failed"])
+
+    def test_legacy_state_bootstrap_and_unsafe_inputs_rejected(self):
+        t0 = 1_700_000_000
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([{"name": "okpkg", "ver": "1.0-1"}]))
+        (self.arch_dir / "extra.db").write_bytes(make_db_tar([{"name": "other", "ver": "1.0-1"}]))
+        self._write_default_cachy()
+        # Pre-merge legacy state.txt (no # generated): triggers sync_state heartbeat, does NOT rebuild okpkg
+        legacy_state = "# pkgbase arch-version-built-from ok|failed\nokpkg 1.0-1 ok\n"
+        res, out = self._run_plan(["okpkg"], legacy_state, now=t0)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(out["need"]), [])
+        self.assertEqual(json.loads(out["need_pkgs"]), {})
+        self.assertEqual(out["sync_state"], "true")
+
+        # Unsafe pkgbase injection in packages.txt fails closed
+        res, out = self._run_plan(["okpkg]$(id)"], legacy_state, now=t0)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(out, {})
+
+        # Unsafe %VERSION% in unsigned Arch db fails closed
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([{"name": "okpkg", "ver": "1.0-1 $(id)"}]))
+        res, out = self._run_plan(["okpkg"], legacy_state, now=t0)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(out, {})
 
 
 class TestPublishPruneAndSafety(unittest.TestCase):
@@ -1051,6 +1154,7 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         self._put_signed_asset("state.txt", state0)
 
         # Prune oldpkg (stale+drop) and failonly (drop), mark keeppkg outdated since 2000
+        self.gh_log.write_text("", encoding="utf-8")
         res = self._run_publish({
             "PRUNE": "1",
             "STALE": '["oldpkg"]',
@@ -1061,6 +1165,15 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             "GRACE_SECONDS": "86400",
         })
         self.assertEqual(res.returncode, 0, res.stderr)
+        evs = [json.loads(ln) for ln in self.gh_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(
+            evs,
+            [
+                {"op": "upload", "files": ["arch-v3.files", "arch-v3.files.sig"]},
+                {"op": "upload", "files": ["arch-v3.db", "arch-v3.db.sig"]},
+                {"op": "upload", "files": ["state.txt", "state.txt.sig"]},
+            ],
+        )
         self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["keeppkg"])
         self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.files").read_bytes()), ["keeppkg"])
 
@@ -1144,14 +1257,26 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         spl_dir.mkdir(parents=True)
         (spl_dir / "spl-2.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("spl", "spl", "2.0-1.0"))
 
+        self.gh_log.write_text("", encoding="utf-8")
         res = self._run_publish({
             "NEED": '[{"base":"keeppkg","ver":"2.0-1","tag":"2.0-1"},{"base":"spl","ver":"2.0-1","tag":"2.0-1"}]',
+            "NEED_PKGS": '{"keeppkg":{"keeppkg":"2.0-1"},"spl":{"spl":"2.0-1"}}',
             "OUTDATED": '{"keeppkg":1000,"spl":1000}',
             "NOW": "2000",
             "TODAY": "2026-12-13",
             "GRACE_SECONDS": "86400",
         })
         self.assertEqual(res.returncode, 0, res.stderr)
+        evs = [json.loads(ln) for ln in self.gh_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(
+            evs,
+            [
+                {"op": "upload", "files": ["spl-2.0-1.0-x86_64.pkg.tar.zst", "spl-2.0-1.0-x86_64.pkg.tar.zst.sig"]},
+                {"op": "upload", "files": ["arch-v3.files", "arch-v3.files.sig"]},
+                {"op": "upload", "files": ["arch-v3.db", "arch-v3.db.sig"]},
+                {"op": "upload", "files": ["state.txt", "state.txt.sig"]},
+            ],
+        )
         # spl-old dropped, spl updated, lagged keeppkg still served!
         self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["keeppkg", "spl"])
         state = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
@@ -1180,14 +1305,93 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         self._put_signed_asset("state.txt", b"# generated 1000\n")
         spoof_dir = self.work_dir / "pkgs" / "pkg-foo"
         spoof_dir.mkdir(parents=True)
+        # 1. Mismatched pkgbase
         (spoof_dir / "systemd-1.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("systemd", "systemd", "1.0-1.0"))
+        res = self._run_publish({
+            "NEED": '[{"base":"foo","ver":"1.0-1","tag":"1.0-1"}]',
+            "NEED_PKGS": '{"foo":{"foo":"1.0-1"}}',
+            "NOW": "2000",
+            "TODAY": "2026-12-13",
+        })
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse((self.rel_dir / "systemd-1.0-1.0-x86_64.pkg.tar.zst").exists())
+
+        # 2. Forged pkgbase=foo with spoofed pkgname=systemd alongside valid foo
+        (spoof_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("foo", "foo", "1.0-1.0"))
+        (spoof_dir / "systemd-1.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("systemd", "foo", "1.0-1.0"))
+        res = self._run_publish({
+            "NEED": '[{"base":"foo","ver":"1.0-1","tag":"1.0-1"}]',
+            "NEED_PKGS": '{"foo":{"foo":"1.0-1"}}',
+            "NOW": "2000",
+            "TODAY": "2026-12-13",
+        })
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse((self.rel_dir / "systemd-1.0-1.0-x86_64.pkg.tar.zst").exists())
+        self.assertFalse((self.rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst").exists())
+
+        # 3. Missing subpackage in split build rejected
+        (spoof_dir / "systemd-1.0-1.0-x86_64.pkg.tar.zst").unlink()
+        res = self._run_publish({
+            "NEED": '[{"base":"foo","ver":"1.0-1","tag":"1.0-1"}]',
+            "NEED_PKGS": '{"foo":{"foo":"1.0-1","foo-libs":"1.0-1"}}',
+            "NOW": "2000",
+            "TODAY": "2026-12-13",
+        })
+        self.assertNotEqual(res.returncode, 0)
+
+        # 4. Missing NEED_PKGS fails closed
         res = self._run_publish({
             "NEED": '[{"base":"foo","ver":"1.0-1","tag":"1.0-1"}]',
             "NOW": "2000",
             "TODAY": "2026-12-13",
         })
         self.assertNotEqual(res.returncode, 0)
-        self.assertFalse((self.rel_dir / "systemd-1.0-1.0-x86_64.pkg.tar.zst").exists())
+
+    def test_split_pkgbase_with_overridden_subpkg_version_succeeds(self):
+        self._put_signed_asset("state.txt", b"# generated 1000\n")
+        lt_dir = self.work_dir / "pkgs" / "pkg-linux-tools"
+        lt_dir.mkdir(parents=True)
+        (lt_dir / "perf-6.12-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("perf", "linux-tools", "6.12-1.0"))
+        (lt_dir / "usbip-1.2.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("usbip", "linux-tools", "1:2.0-1.0"))
+        res = self._run_publish({
+            "NEED": '[{"base":"linux-tools","ver":"6.12-1","tag":"6.12-1"}]',
+            "NEED_PKGS": '{"linux-tools":{"perf":"6.12-1","usbip":"1:2.0-1"}}',
+            "NOW": "2000",
+            "TODAY": "2026-12-13",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["perf", "usbip"])
+
+    def test_legacy_state_bootstrap_and_unsigned_new_state_rejected(self):
+        entries = [{"name": "keeppkg", "base": "keeppkg", "ver": "1.0-1.1", "filename": "keeppkg-1.0-1.1-x86_64.pkg.tar.zst"}]
+        self._put_signed_asset("arch-v3.db", make_db_tar(entries))
+        self._put_signed_asset("arch-v3.files", make_db_tar(entries, include_files=True))
+        self._put_signed_asset("keeppkg-1.0-1.1-x86_64.pkg.tar.zst", make_pkg_tar("keeppkg", "keeppkg", "1.0-1.1"))
+        # Pre-merge legacy state.txt WITHOUT state.txt.sig
+        (self.rel_dir / "state.txt").write_bytes(b"# pkgbase arch-version-built-from ok|failed\nkeeppkg 1.0-1 ok\n")
+        res = self._run_publish({
+            "PRUNE": "1",
+            "STALE": "[]",
+            "DROP": "[]",
+            "OUTDATED": "{}",
+            "NOW": "2000",
+            "TODAY": "2026-12-13",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((self.rel_dir / "state.txt.sig").is_file())
+        self.assertIn("# generated 2000\n", (self.rel_dir / "state.txt").read_text(encoding="utf-8"))
+
+        # Once upgraded to new format, missing state.txt.sig MUST fail closed
+        (self.rel_dir / "state.txt.sig").unlink()
+        res = self._run_publish({
+            "PRUNE": "1",
+            "STALE": "[]",
+            "DROP": "[]",
+            "OUTDATED": "{}",
+            "NOW": "3000",
+            "TODAY": "2026-12-13",
+        })
+        self.assertNotEqual(res.returncode, 0)
 
 
 if __name__ == "__main__":

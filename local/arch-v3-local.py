@@ -50,8 +50,8 @@ MAX_UNPACKED = 128 << 20       # decompressed db contents (well under MemoryMax=
 MAX_LAG = 7 * 86400            # 7-day maximum lag behind official Arch
 MAX_FUTURE_SKEW = 300          # 5-minute clock skew tolerance on signed timestamps
 SERVED_TTL = 24 * 3600         # keep redirect allow-list entries for 24 h
-MEMBER_RE = re.compile(r"([A-Za-z0-9@_][A-Za-z0-9@._+:-]*)(?:/(desc|files))?/?")   # dir = name-[epoch:]ver-rel
-FILE_RE = re.compile(r"/([A-Za-z0-9@_][A-Za-z0-9@._+-]*\.pkg\.tar\.(?:zst|xz|gz)(?:\.sig)?)")
+MEMBER_RE = re.compile(r"([A-Za-z0-9@_+][A-Za-z0-9@._+:-]*)(?:/(desc|files))?/?")   # dir = name-[epoch:]ver-rel
+FILE_RE = re.compile(r"/([A-Za-z0-9@_+][A-Za-z0-9@._+-]*\.pkg\.tar\.(?:zst|xz|gz)(?:\.sig)?)")
 
 
 def _cache_dir():
@@ -202,6 +202,16 @@ def v3_version(arch_version):
     return f"{m[1]}-{rel}"
 
 
+def valid_v3_versions(arch_version):
+    """Allowed v3 rebuild versions: N -> N.0 (plus legacy N.1 transition), N.M -> N.(M+1)."""
+    m = re.fullmatch(r"(.+)-(\d+)(?:\.(\d+))?", arch_version)
+    if not m:
+        return ()
+    if m[3] is not None:
+        return (f"{m[1]}-{m[2]}.{int(m[3]) + 1}",)
+    return (f"{m[1]}-{m[2]}.0", f"{m[1]}-{m[2]}.1")
+
+
 def _parse_evr(evr):
     i, n = 0, len(evr)
     while i < n and "0" <= evr[i] <= "9":
@@ -307,7 +317,7 @@ def parse_state(text, now):
             continue
         if line.startswith("# generated "):
             parts = line.split()
-            if len(parts) != 3 or not parts[2].isdigit():
+            if generated is not None or len(parts) != 3 or not (parts[2].isascii() and parts[2].isdigit()):
                 return None
             generated = int(parts[2])
             continue
@@ -317,10 +327,15 @@ def parse_state(text, now):
         if len(parts) < 3 or parts[2] not in ("ok", "failed"):
             return None
         base, ver, status = parts[0], parts[1], parts[2]
-        if status == "ok" and len(parts) >= 4:
-            if not parts[3].isdigit():
+        if status == "ok":
+            if len(parts) == 4:
+                if not (parts[3].isascii() and parts[3].isdigit()):
+                    return None
+                outdated[base] = (ver, int(parts[3]))
+            elif len(parts) != 3:
                 return None
-            outdated[base] = (ver, int(parts[3]))
+        elif len(parts) not in (3, 4):
+            return None
     if generated is None:
         return None
     if now - generated > MAX_LAG or generated - now > MAX_FUTURE_SKEW:
@@ -358,6 +373,7 @@ def keep_set(v3db, now=None):
     if now is None:
         now = time.time()
     arch_ver = {}
+    arch_base = {}
     arch_base_names = {}
     for r in ("core", "extra"):
         fetch(ARCH.format(r), cache=f"arch-{r}.db")
@@ -365,7 +381,9 @@ def keep_set(v3db, now=None):
         if not entries:
             raise ValueError(f"empty Arch {r}.db")
         for name, (ver, base) in entries.items():
-            arch_ver[name] = ver
+            if name not in arch_ver:
+                arch_ver[name] = ver
+                arch_base[name] = base
             arch_base_names.setdefault(base, set()).add(name)
 
     local = {**local_db("core"), **local_db("extra")}   # what pacman synced last time
@@ -408,12 +426,12 @@ def keep_set(v3db, now=None):
         all_lagged_or_exact = True
         for name, ver in zip(names, vers):
             av = arch_ver.get(name)
-            if not av:
+            if not av or arch_base.get(name) != base:
                 all_exact = all_lagged_or_exact = False
                 break
             lv = local.get(name)
             eff_av = lv if (lv and lv != av and vercmp(lv, av) > 0) else av
-            if ver == v3_version(eff_av):
+            if ver in valid_v3_versions(eff_av):
                 continue
             all_exact = False
             if vercmp(ver, eff_av) >= 0:
@@ -436,13 +454,13 @@ def keep_set(v3db, now=None):
         if info is None:
             continue
         ok_ver, outdated_since = info
-        exp_ok_v3 = v3_version(ok_ver)
-        if not exp_ok_v3:
+        exp_ok_v3s = valid_v3_versions(ok_ver)
+        if not exp_ok_v3s:
             continue
         if base in names:
-            if vers[names.index(base)] != exp_ok_v3:
+            if vers[names.index(base)] not in exp_ok_v3s:
                 continue
-        elif exp_ok_v3 not in vers:
+        elif not any(v in exp_ok_v3s for v in vers):
             continue
         if outdated_since - now > MAX_FUTURE_SKEW:
             continue

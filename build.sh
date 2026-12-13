@@ -3,6 +3,8 @@
 # Usage: build.sh <pkgbase> <tag>   Output: ./out/*.pkg.tar.zst
 set -euo pipefail
 base=$1 tag=$2
+[[ $base =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgbase '$base'" >&2; exit 1; }
+[[ $tag =~ ^[A-Za-z0-9@._+~][A-Za-z0-9@._+~-]*$ ]] || { echo "ERROR: unsafe git tag '$tag'" >&2; exit 1; }
 out=$PWD/out
 conf=$PWD/buildopts.conf
 mkdir -p "$out"
@@ -35,7 +37,7 @@ bash -c 'source /etc/makepkg.conf; for f in /etc/makepkg.conf.d/*.conf; do sourc
 # names like 'a+b' map differently in devtools (none in packages.txt)
 project=${base//+/plus}; [ "$project" = tree ] && project=unix-tree
 cd /home/builder
-sudo -u builder git clone -q --depth 1 --branch "$tag" \
+sudo -u builder git clone -q --depth 1 --branch "$tag" -- \
   "https://gitlab.archlinux.org/archlinux/packaging/packages/$project.git" src
 cd src
 # buildopts.conf (PKGBUILD untouched): meson/cmake args via wrappers in front of /usr/bin,
@@ -94,5 +96,5 @@ fi
 shopt -s nullglob
 pkgs=(./*.pkg.tar.zst)
 (( ${#pkgs[@]} > 0 )) || { echo "no .pkg.tar.zst produced" >&2; exit 1; }
-for f in "${pkgs[@]}"; do mv -- "$f" "$out/$(basename "${f//:/.}")"; done
+for f in "${pkgs[@]}"; do mv -- "$f" "$out/$(basename -- "${f//:/.}")"; done
 ls -l "$out"

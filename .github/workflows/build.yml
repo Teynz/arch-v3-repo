@@ -36,6 +36,7 @@ jobs:
       contents: read
     outputs:
       need: ${{ steps.plan.outputs.need }}
+      need_pkgs: ${{ steps.plan.outputs.need_pkgs }}
       stale: ${{ steps.plan.outputs.stale }}
       drop: ${{ steps.plan.outputs.drop }}
       outdated: ${{ steps.plan.outputs.outdated }}
@@ -69,7 +70,7 @@ jobs:
 
   build:   # runs foreign build code: no secrets, read-only token
     needs: [plan, prune]
-    if: always() && needs.plan.result == 'success' && needs.plan.outputs.need != '[]' && (needs.prune.result == 'success' || needs.prune.result == 'skipped')
+    if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.need != '[]' && (needs.prune.result == 'success' || needs.prune.result == 'skipped')
     runs-on: ubuntu-latest
     container: ghcr.io/archlinux/archlinux:base-devel
     permissions:
@@ -96,7 +97,7 @@ jobs:
 
   publish:
     needs: [plan, prune, build]
-    if: always() && needs.plan.result == 'success' && needs.plan.outputs.need != '[]' && needs.build.result != 'skipped' && (needs.prune.result == 'success' || needs.prune.result == 'skipped')
+    if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.need != '[]' && (needs.build.result == 'success' || needs.build.result == 'failure') && (needs.prune.result == 'success' || needs.prune.result == 'skipped')
     runs-on: ubuntu-latest
     container: ghcr.io/archlinux/archlinux:base
     permissions:
@@ -109,11 +110,13 @@ jobs:
         with:
           pattern: pkg-*
           path: pkgs
+          merge-multiple: false
       - run: bash ./publish.sh
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GH_TOKEN: ${{ github.token }}
           NEED: ${{ needs.plan.outputs.need }}
+          NEED_PKGS: ${{ needs.plan.outputs.need_pkgs }}
           OUTDATED: ${{ needs.plan.outputs.outdated }}
       - name: report build failures (red only for new ones)
         run: |
