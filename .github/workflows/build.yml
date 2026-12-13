@@ -1,13 +1,13 @@
 name: build
 on:
   schedule:
-    # hourly: an Arch update removes our older build within ~1 h if no build run is active (runs are
-    # serialized), then rebuilds; a build that failed for the current Arch version is retried once per UTC day
+    # hourly: plans rebuilds, persists outdated_since (7d lag window), prunes >7d/dropped/CachyOS packages;
+    # a build that failed for the current Arch version is retried once per UTC day
     - cron: "53 * * * *"
   workflow_dispatch:   # manual run: also retries failed builds
   push:                # build fixes: also retry failed builds
     branches: [main]
-    paths: [packages.txt, build.sh, buildopts.conf, publish.sh, .github/workflows/build.yml]
+    paths: [packages.txt, build.sh, buildopts.conf, plan.sh, publish.sh, .github/workflows/build.yml]
 
 concurrency:
   group: repo
@@ -36,63 +36,40 @@ jobs:
       contents: read
     outputs:
       need: ${{ steps.plan.outputs.need }}
-      changed: ${{ steps.plan.outputs.changed }}
       stale: ${{ steps.plan.outputs.stale }}
+      drop: ${{ steps.plan.outputs.drop }}
+      outdated: ${{ steps.plan.outputs.outdated }}
+      sync_state: ${{ steps.plan.outputs.sync_state }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: plan
         env:   # push/manual: retry all failed builds; hourly: only those not attempted today (date in state.txt)
           RETRY: ${{ github.event_name != 'schedule' && '1' || '' }}
         run: |
-          pacman -Syu --noconfirm --needed jq
-          # Arch (core/extra sync dbs, never testing): pkgbase -> version
-          declare -A arch ok failed fdate
-          while read -r b v; do arch[$b]=$v; done < <( { tar -xOf /var/lib/pacman/sync/core.db --wildcards '*/desc'
-            tar -xOf /var/lib/pacman/sync/extra.db --wildcards '*/desc'; } |
-            awk '/^%BASE%/{getline b} /^%VERSION%/{getline v; print b, v}' | sort -u)
-          # state.txt: pkgbase -> Arch version it was built from
-          # 404 = no state yet; any other error aborts (never treat an outage as "empty")
-          code=$(curl -sSL -o state.txt -w '%{http_code}' "https://github.com/$GITHUB_REPOSITORY/releases/download/repo/state.txt")
-          case $code in 200) ;; 404) : > state.txt ;; *) echo "state.txt download failed: HTTP $code"; exit 1 ;; esac
-          while read -r b v s d; do [[ $b == \#* ]] && continue; [ "$s" = ok ] && ok[$b]=$v || { failed[$b]=$v; fdate[$b]=${d:-}; }; done < state.txt
-          want=$(grep -v '^#' packages.txt | sort -u)
-          need=() changed=() stale=()   # stale: published builds to remove now (prune job)
-          today=$(date -u +%F)
-          for b in $want; do
-            v=${arch[$b]:-}; [ -n "$v" ] || { echo "::warning::$b not in Arch core/extra"; continue; }
-            [ "${ok[$b]:-}" = "$v" ] && continue
-            [ -n "${ok[$b]:-}" ] && changed+=("$b") stale+=("$b")   # outdated: prune now
-            [ "${failed[$b]:-}" = "$v" ] && [ -z "$RETRY" ] && [ "${fdate[$b]:-}" = "$today" ] &&
-              { echo "skip $b $v (failed today)"; continue; }
-            need+=("$(jq -nc --arg b "$b" --arg v "$v" '{base:$b, ver:$v, tag:($v | gsub(":"; "-"))}')"); changed+=("$b")
-          done
-          for b in "${!ok[@]}"; do grep -qx "$b" <<<"$want" || changed+=("$b") stale+=("$b"); done   # dropped from list
-          echo "need=$(printf '%s\n' "${need[@]}" | jq -sc .)" >> "$GITHUB_OUTPUT"
-          for k in changed stale; do
-            declare -n arr=$k
-            echo "$k=$(printf '%s\n' "${arr[@]}" | jq -Rsc 'split("\n") | map(select(length > 0)) | unique')" >> "$GITHUB_OUTPUT"
-          done
+          bash ./plan.sh
           cat "$GITHUB_OUTPUT"
 
-  prune:   # remove outdated packages before the (possibly hours-long) builds
+  prune:   # prune expired/dropped/CachyOS packages and persist signed state.txt before builds
     needs: plan
-    if: needs.plan.outputs.stale != '[]'
+    if: needs.plan.outputs.sync_state == 'true'
     runs-on: ubuntu-latest
     container: ghcr.io/archlinux/archlinux:base
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: ./publish.sh
+      - run: bash ./publish.sh
         env:
           PRUNE: "1"
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GH_TOKEN: ${{ github.token }}
-          CHANGED: ${{ needs.plan.outputs.stale }}
+          STALE: ${{ needs.plan.outputs.stale }}
+          DROP: ${{ needs.plan.outputs.drop }}
+          OUTDATED: ${{ needs.plan.outputs.outdated }}
 
   build:   # runs foreign build code: no secrets, read-only token
     needs: [plan, prune]
-    if: always() && needs.plan.outputs.need != '[]' && (needs.prune.result == 'success' || needs.prune.result == 'skipped')
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.need != '[]' && (needs.prune.result == 'success' || needs.prune.result == 'skipped')
     runs-on: ubuntu-latest
     container: ghcr.io/archlinux/archlinux:base-devel
     permissions:
@@ -107,7 +84,10 @@ jobs:
     continue-on-error: true   # a failed build alone does not turn the run red; publish decides (new failures only)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: ./build.sh "${{ matrix.pkg.base }}" "${{ matrix.pkg.tag }}"
+      - env:
+          PKG_BASE: ${{ matrix.pkg.base }}
+          PKG_TAG: ${{ matrix.pkg.tag }}
+        run: bash ./build.sh "$PKG_BASE" "$PKG_TAG"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pkg-${{ matrix.pkg.base }}
@@ -115,8 +95,8 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: [plan, build]
-    if: always() && needs.plan.outputs.need != '[]' && needs.build.result != 'skipped'
+    needs: [plan, prune, build]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.need != '[]' && needs.build.result != 'skipped' && (needs.prune.result == 'success' || needs.prune.result == 'skipped')
     runs-on: ubuntu-latest
     container: ghcr.io/archlinux/archlinux:base
     permissions:
@@ -129,12 +109,12 @@ jobs:
         with:
           pattern: pkg-*
           path: pkgs
-      - run: ./publish.sh
+      - run: bash ./publish.sh
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GH_TOKEN: ${{ github.token }}
-          CHANGED: ${{ needs.plan.outputs.changed }}
           NEED: ${{ needs.plan.outputs.need }}
+          OUTDATED: ${{ needs.plan.outputs.outdated }}
       - name: report build failures (red only for new ones)
         run: |
           [ -s failures.txt ] || exit 0

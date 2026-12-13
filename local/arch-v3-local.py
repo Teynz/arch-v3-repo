@@ -6,15 +6,15 @@ connection (fd 3); it answers one HTTP request and exits.
 
 GET /arch-v3.db, /arch-v3.files
     Downloads the signed arch-v3 db from GitHub, verifies it with gpgv against the
-    pinned repo key, and serves only packages that are exact v3 rebuilds of the
-    *current* Arch version (fresh core/extra db from the Arch mirror) and that no
-    CachyOS repo ships. Stale builds are therefore never offered: pacman falls back
-    to the next repo ([core]/[extra]). On any error an empty db is served (same
-    fallback, never a stale db). Build demand is handled outside this program: the
-    user unit arch-v3-request-builds.path runs update-list.sh when pacman stores the db.
+    pinned repo key, and serves only pkgbases that no CachyOS repo ships and that are
+    either exact v3 rebuilds of the current Arch version or lag <= 7 days behind
+    official Arch per the signed, fresh state.txt. Stale (> 7 d), CachyOS-shipped,
+    or unverified builds are omitted so pacman uses CachyOS or official [core]/[extra].
+    On any db/signature/fetch error an empty db is served (fail safe). Build demand is
+    handled outside this program: arch-v3-request-builds.path runs update-list.sh.
 GET /<package file>[.sig]
-    302 redirect to the GitHub release asset, only for file names in the db served
-    last. pacman verifies every package signature with its keyring.
+    302 redirect to the GitHub release asset, only for file names in the TTL-aged
+    allow-list of recently served dbs. pacman verifies every package signature.
 Everything else: 404. Only constant https upstreams; no secrets in this file.
 """
 import base64
@@ -42,13 +42,23 @@ ARCH = "https://geo.mirror.pkgbuild.com/{0}/os/x86_64/{0}.db"   # Arch's CDN (Ar
 FPR = "961B79D8618A4C989D5296C9991A2D2746959E13"                 # arch-v3-repo signing key
 KEY = Path(__file__).resolve().with_name("arch-v3-repo.asc")
 SYNC = Path("/var/lib/pacman/sync")
-CACHE = Path(os.environ.get("CACHE_DIRECTORY") or tempfile.mkdtemp(prefix="arch-v3-local-"))
-SERVED = CACHE / "served.json"   # package file names of the db served last (redirect allow-list)
+CACHYOS_REPOS = ("cachyos-v3", "cachyos-core-v3", "cachyos-extra-v3", "cachyos")
+CACHE = Path(os.environ["CACHE_DIRECTORY"]) if os.environ.get("CACHE_DIRECTORY") else None
 TIMEOUT = 30
 MAX_DOWNLOAD = 64 << 20        # compressed
-MAX_UNPACKED = 512 << 20       # decompressed db contents
-MEMBER_RE = re.compile(r"([A-Za-z0-9@._+:-]+)(?:/(desc|files))?/?")   # dir = name-[epoch:]ver-rel
-FILE_RE = re.compile(r"/([A-Za-z0-9@._+-]+\.pkg\.tar\.(?:zst|xz|gz)(?:\.sig)?)")
+MAX_UNPACKED = 128 << 20       # decompressed db contents (well under MemoryMax=1G)
+MAX_LAG = 7 * 86400            # 7-day maximum lag behind official Arch
+MAX_FUTURE_SKEW = 300          # 5-minute clock skew tolerance on signed timestamps
+SERVED_TTL = 24 * 3600         # keep redirect allow-list entries for 24 h
+MEMBER_RE = re.compile(r"([A-Za-z0-9@_][A-Za-z0-9@._+:-]*)(?:/(desc|files))?/?")   # dir = name-[epoch:]ver-rel
+FILE_RE = re.compile(r"/([A-Za-z0-9@_][A-Za-z0-9@._+-]*\.pkg\.tar\.(?:zst|xz|gz)(?:\.sig)?)")
+
+
+def _cache_dir():
+    global CACHE
+    if CACHE is None:
+        CACHE = Path(tempfile.mkdtemp(prefix="arch-v3-local-"))
+    return CACHE
 
 
 def log(msg):
@@ -73,7 +83,7 @@ def fetch(url, cache=None):
     """GET an https URL (size-limited). cache: file name in CACHE, revalidated with If-Modified-Since."""
     assert url.startswith("https://")
     req = urllib.request.Request(url, headers={"User-Agent": "arch-v3-local"})
-    cpath = CACHE / cache if cache else None
+    cpath = _cache_dir() / cache if cache else None
     if cpath and cpath.is_file():
         req.add_header("If-Modified-Since", email.utils.formatdate(cpath.stat().st_mtime, usegmt=True))
     try:
@@ -102,6 +112,16 @@ def dearmor(text):
     return base64.b64decode("".join(l for l in lines if not l.startswith("=")), validate=True)
 
 
+def _validsig_matches(stdout, fpr):
+    for line in stdout.splitlines():
+        parts = line.split()
+        # [GNUPG:] VALIDSIG <sig_fpr> <date> <ts> <exp> <ver> <res> <pk_algo> <hash_algo> <class> [<primary_fpr>]
+        if len(parts) >= 3 and parts[0] == "[GNUPG:]" and parts[1] == "VALIDSIG":
+            if parts[2] == fpr or (len(parts) >= 12 and parts[11] == fpr):
+                return True
+    return False
+
+
 def verify(data, sig):
     """True only if sig is a valid detached signature over data by the pinned key."""
     with tempfile.TemporaryDirectory() as d:
@@ -111,7 +131,7 @@ def verify(data, sig):
         sf.write_bytes(sig)
         r = subprocess.run(["gpgv", "--homedir", d, "--status-fd", "1", "--keyring", str(kr), str(sf), str(df)],
                            capture_output=True, text=True, timeout=TIMEOUT, env={"PATH": "/usr/bin", "HOME": d})
-    return r.returncode == 0 and re.search(rf"^\[GNUPG:\] VALIDSIG {FPR} ", r.stdout, re.M) is not None
+    return r.returncode == 0 and _validsig_matches(r.stdout, FPR)
 
 
 def read_db(data):
@@ -145,41 +165,167 @@ def field(entry, key):
     return v[0] if v else None
 
 
-def versions(path):
-    """{pkgname: version} of a db file; parsed result cached in CACHE per (path, size, mtime)."""
+def db_entries(path):
+    """{pkgname: (version, pkgbase)} of a db file; parsed result cached in CACHE per (path, size, mtime)."""
     st = path.stat()
     key = [str(path), st.st_size, st.st_mtime_ns]
-    cfile = CACHE / f"versions-{path.name}.json"
+    cfile = _cache_dir() / f"entries-{path.name}.json"
     try:
         c = json.loads(cfile.read_text())
         if c["key"] == key:
-            return c["v"]
-    except (OSError, ValueError, KeyError, TypeError):
+            return {k: (v[0], v[1]) for k, v in c["e"].items()}
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
         pass
-    v = {field(e, "NAME"): field(e, "VERSION") for e in read_db(path.read_bytes()).values() if field(e, "NAME")}
+    e = {}
+    for entry in read_db(path.read_bytes()).values():
+        name = field(entry, "NAME")
+        ver = field(entry, "VERSION")
+        if name and ver:
+            e[name] = [ver, field(entry, "BASE") or name]
     tmp = cfile.with_name(f".{cfile.name}.{os.getpid()}")
-    tmp.write_text(json.dumps({"key": key, "v": v}))
+    tmp.write_text(json.dumps({"key": key, "e": e}))
     os.replace(tmp, cfile)
-    return v
+    return {k: (v[0], v[1]) for k, v in e.items()}
 
 
 def local_db(name):
     p = SYNC / f"{name}.db"
-    return versions(p) if p.is_file() else {}
+    return {k: v[0] for k, v in db_entries(p).items()} if p.is_file() else {}
 
 
 def v3_version(arch_version):
-    """Version build.sh gives our rebuild: pkgrel N -> N.1, N.M -> N.(M+1)."""
+    """Version build.sh gives our rebuild: pkgrel N -> N.0, N.M -> N.(M+1)."""
     m = re.fullmatch(r"(.+)-(\d+)(?:\.(\d+))?", arch_version)
     if not m:
         return None
-    rel = f"{m[2]}.{int(m[3]) + 1}" if m[3] else f"{m[2]}.1"
+    rel = f"{m[2]}.{int(m[3]) + 1}" if m[3] is not None else f"{m[2]}.0"
     return f"{m[1]}-{rel}"
 
 
+def _parse_evr(evr):
+    i, n = 0, len(evr)
+    while i < n and "0" <= evr[i] <= "9":
+        i += 1
+    if i < n and evr[i] == ":":
+        epoch = evr[:i] or "0"
+        rest = evr[i + 1:]
+    else:
+        epoch = "0"
+        rest = evr
+    dash = rest.rfind("-")
+    if dash != -1:
+        return epoch, rest[:dash], rest[dash + 1:]
+    return epoch, rest, None
+
+
+def _is_ascii_digit(ch):
+    return "0" <= ch <= "9"
+
+
+def _is_ascii_alpha(ch):
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z")
+
+
+def _is_ascii_alnum(ch):
+    return _is_ascii_digit(ch) or _is_ascii_alpha(ch)
+
+
+def _rpmvercmp(a, b):
+    if a == b:
+        return 0
+    i1 = p1 = 0
+    i2 = p2 = 0
+    n1, n2 = len(a), len(b)
+    while i1 < n1 and i2 < n2:
+        while i1 < n1 and not _is_ascii_alnum(a[i1]):
+            i1 += 1
+        while i2 < n2 and not _is_ascii_alnum(b[i2]):
+            i2 += 1
+        if i1 >= n1 or i2 >= n2:
+            break
+        if (i1 - p1) != (i2 - p2):
+            return -1 if (i1 - p1) < (i2 - p2) else 1
+        p1, p2 = i1, i2
+        if _is_ascii_digit(a[p1]):
+            while p1 < n1 and _is_ascii_digit(a[p1]):
+                p1 += 1
+            while p2 < n2 and _is_ascii_digit(b[p2]):
+                p2 += 1
+            isnum = True
+        else:
+            while p1 < n1 and _is_ascii_alpha(a[p1]):
+                p1 += 1
+            while p2 < n2 and _is_ascii_alpha(b[p2]):
+                p2 += 1
+            isnum = False
+        if i1 == p1:
+            return -1
+        if i2 == p2:
+            return 1 if isnum else -1
+        s1, s2 = a[i1:p1], b[i2:p2]
+        if isnum:
+            s1 = s1.lstrip("0")
+            s2 = s2.lstrip("0")
+            if len(s1) != len(s2):
+                return 1 if len(s1) > len(s2) else -1
+        if s1 != s2:
+            return -1 if s1 < s2 else 1
+        i1, i2 = p1, p2
+    if i1 >= n1 and i2 >= n2:
+        return 0
+    rem1_alpha = i1 < n1 and _is_ascii_alpha(a[i1])
+    rem2_alpha = i2 < n2 and _is_ascii_alpha(b[i2])
+    if (i1 >= n1 and not rem2_alpha) or rem1_alpha:
+        return -1
+    return 1
+
+
 def vercmp(a, b):
-    return int(subprocess.run(["vercmp", a, b], capture_output=True, text=True, timeout=TIMEOUT,
-                              check=True, env={"PATH": "/usr/bin"}).stdout)
+    """Exact libalpm alpm_pkg_vercmp semantics (epoch:pkgver-pkgrel)."""
+    if a == b:
+        return 0
+    e1, v1, r1 = _parse_evr(a)
+    e2, v2, r2 = _parse_evr(b)
+    rc = _rpmvercmp(e1, e2)
+    if rc != 0:
+        return rc
+    rc = _rpmvercmp(v1, v2)
+    if rc != 0:
+        return rc
+    if r1 is not None and r2 is not None:
+        return _rpmvercmp(r1, r2)
+    return 0
+
+
+def parse_state(text, now):
+    """Parse signed state.txt. Returns {'generated': int, 'outdated': {base: (ver, since)}} or None."""
+    generated = None
+    outdated = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("# generated "):
+            parts = line.split()
+            if len(parts) != 3 or not parts[2].isdigit():
+                return None
+            generated = int(parts[2])
+            continue
+        if line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 3 or parts[2] not in ("ok", "failed"):
+            return None
+        base, ver, status = parts[0], parts[1], parts[2]
+        if status == "ok" and len(parts) >= 4:
+            if not parts[3].isdigit():
+                return None
+            outdated[base] = (ver, int(parts[3]))
+    if generated is None:
+        return None
+    if now - generated > MAX_LAG or generated - now > MAX_FUTURE_SKEW:
+        return None
+    return {"generated": generated, "outdated": outdated}
 
 
 def upstream(kind):
@@ -190,63 +336,178 @@ def upstream(kind):
     return read_db(data)
 
 
-def keep_set(v3db):
-    """dirnames of entries that are current v3 rebuilds of Arch packages CachyOS does not ship."""
-    arch = {}
+def upstream_state(now):
+    """Verified, fresh state.txt from GitHub, or None (fall back to strict exact-match mode)."""
+    try:
+        data = fetch(GH + "state.txt")
+        sig = fetch(GH + "state.txt.sig")
+        if not verify(data, sig):
+            log(f"state.txt: signature invalid or not by {FPR} - strict mode")
+            return None
+        st = parse_state(data.decode("utf-8"), now)
+        if st is None:
+            log("state.txt: missing/stale/invalid timestamp or format - strict mode")
+        return st
+    except Exception as ex:
+        log(f"state.txt: ERROR {type(ex).__name__}: {ex} - strict mode")
+        return None
+
+
+def keep_set(v3db, now=None):
+    """dirnames of entries allowed by Rules 1-3 (pkgbase-atomic, fail-safe)."""
+    if now is None:
+        now = time.time()
+    arch_ver = {}
+    arch_base_names = {}
     for r in ("core", "extra"):
         fetch(ARCH.format(r), cache=f"arch-{r}.db")
-        arch.update(versions(CACHE / f"arch-{r}.db"))
-    local = {**local_db("core"), **local_db("extra")}            # what pacman synced last time
+        entries = db_entries(_cache_dir() / f"arch-{r}.db")
+        if not entries:
+            raise ValueError(f"empty Arch {r}.db")
+        for name, (ver, base) in entries.items():
+            arch_ver[name] = ver
+            arch_base_names.setdefault(base, set()).add(name)
+
+    local = {**local_db("core"), **local_db("extra")}   # what pacman synced last time
+
+    # Rule 1: require all 4 CachyOS sync dbs (plus any extra cachyos*.db); missing/corrupt fails safe.
     cachy = set()
-    for p in SYNC.glob("cachyos*.db"):                             # verified by pacman (signed dbs)
-        cachy |= versions(p).keys()
-    keep = set()
+    seen_cachy = set()
+    for r in CACHYOS_REPOS:
+        p = SYNC / f"{r}.db"
+        if not p.is_file():
+            raise FileNotFoundError(f"missing CachyOS sync db: {p}")
+        entries = db_entries(p)
+        if not entries:
+            raise ValueError(f"empty CachyOS sync db: {p}")
+        cachy |= entries.keys()
+        seen_cachy.add(p.resolve())
+    for p in SYNC.glob("cachyos*.db"):
+        if p.resolve() not in seen_cachy:
+            cachy |= db_entries(p).keys()
+
+    by_base = {}
     for d, e in v3db.items():
-        name, ver = field(e, "NAME"), field(e, "VERSION")
-        av = arch.get(name)
-        if not name or not av or name in cachy or ver != v3_version(av):
+        name = field(e, "NAME")
+        base = field(e, "BASE") or name or d
+        by_base.setdefault(base, []).append((d, e))
+
+    state_loaded = False
+    state = None
+    keep = set()
+    for base, items in by_base.items():
+        names = [field(e, "NAME") for _, e in items]
+        vers = [field(e, "VERSION") for _, e in items]
+        if any(not n for n in names) or any(not v for v in vers):
             continue
-        lv = local.get(name)
-        if lv and lv != av and vercmp(lv, av) > 0:   # pacman's mirror is ahead of ours: not sure, skip
+        # Rule 1: CachyOS always wins; any subpackage in any CachyOS repo drops the whole pkgbase.
+        if (set(names) | arch_base_names.get(base, set())) & cachy:
             continue
-        keep.add(d)
+
+        all_exact = True
+        all_lagged_or_exact = True
+        for name, ver in zip(names, vers):
+            av = arch_ver.get(name)
+            if not av:
+                all_exact = all_lagged_or_exact = False
+                break
+            lv = local.get(name)
+            eff_av = lv if (lv and lv != av and vercmp(lv, av) > 0) else av
+            if ver == v3_version(eff_av):
+                continue
+            all_exact = False
+            if vercmp(ver, eff_av) >= 0:
+                all_lagged_or_exact = False
+                break
+
+        if all_exact:
+            keep.update(d for d, _ in items)
+            continue
+
+        if not all_lagged_or_exact:
+            continue
+        if not state_loaded:
+            state = upstream_state(now)
+            state_loaded = True
+        if state is None:
+            continue
+
+        info = state["outdated"].get(base)
+        if info is None:
+            continue
+        ok_ver, outdated_since = info
+        exp_ok_v3 = v3_version(ok_ver)
+        if not exp_ok_v3:
+            continue
+        if base in names:
+            if vers[names.index(base)] != exp_ok_v3:
+                continue
+        elif exp_ok_v3 not in vers:
+            continue
+        if outdated_since - now > MAX_FUTURE_SKEW:
+            continue
+        if now - outdated_since <= MAX_LAG:
+            keep.update(d for d, _ in items)
+
     return keep
 
 
-def build(kind):
+def build(kind, record_served=True, now=None):
     """Filtered db as .tar.gz bytes; empty db on any error (pacman then falls back to Arch)."""
     buf = io.BytesIO()
     try:
         v3db = upstream("db")
-        keep = keep_set(v3db)
+        keep = keep_set(v3db, now=now)
         src = v3db if kind == "db" else upstream("files")
         with tarfile.open(fileobj=buf, mode="w:gz") as t:
             for d in sorted(keep & src.keys()):
                 for m, content in src[d]["members"]:
                     t.addfile(m, io.BytesIO(content) if content is not None else None)
-        if kind == "db":
-            write_served(sorted(field(v3db[d], "FILENAME") for d in keep if field(v3db[d], "FILENAME")))
+        if kind == "db" and record_served:
+            write_served(sorted(field(v3db[d], "FILENAME") for d in keep if field(v3db[d], "FILENAME")), now=now)
         log(f"{REPO}.{kind}: serving {len(keep & src.keys())} of {len(src)} packages")
-    except Exception as ex:     # fail safe: never a stale db
+    except Exception as ex:     # fail safe: never a stale db; do not wipe served allow-list
         log(f"{REPO}.{kind}: ERROR {type(ex).__name__}: {ex} - serving an empty db")
-        if kind == "db":
-            write_served([])
         buf = io.BytesIO()
         tarfile.open(fileobj=buf, mode="w:gz").close()
     return buf.getvalue()
 
 
-def write_served(names):
-    tmp = SERVED.with_name(f".{SERVED.name}.{os.getpid()}")
-    tmp.write_text(json.dumps(names))
-    os.replace(tmp, SERVED)
+def _served_file():
+    return _cache_dir() / "served.json"
 
 
-def served():
+def _load_served_map(now):
     try:
-        return set(json.loads(SERVED.read_text()))
+        raw = json.loads(_served_file().read_text())
     except (OSError, ValueError):
-        return set()
+        return {}
+    if isinstance(raw, dict):
+        return {k: float(v) for k, v in raw.items()
+                if isinstance(k, str) and isinstance(v, (int, float)) and v >= now}
+    if isinstance(raw, list):
+        return {k: now + SERVED_TTL for k in raw if isinstance(k, str)}
+    return {}
+
+
+def write_served(names, now=None):
+    """Merge served package filenames into a TTL-aged allow-list (never wipes active downloads)."""
+    if now is None:
+        now = time.time()
+    cur = _load_served_map(now)
+    exp = now + SERVED_TTL
+    for n in names:
+        cur[n] = exp
+    sf = _served_file()
+    tmp = sf.with_name(f".{sf.name}.{os.getpid()}")
+    tmp.write_text(json.dumps(cur, sort_keys=True))
+    os.replace(tmp, sf)
+
+
+def served(now=None):
+    if now is None:
+        now = time.time()
+    return set(_load_served_map(now).keys())
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -260,7 +521,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path in (f"/{REPO}.db", f"/{REPO}.files"):
             kind = path.rsplit(".", 1)[1]
-            body = build(kind)
+            body = build(kind, record_served=not head)
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(body)))

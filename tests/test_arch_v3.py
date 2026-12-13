@@ -1,0 +1,1194 @@
+"""Offline unittest suite for arch-v3-local, plan.sh, and publish.sh.
+
+Runnable offline with no external dependencies, network, systemd, or /etc access:
+    python3 -I -m unittest
+"""
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+LOCAL_PY = REPO_ROOT / "local" / "arch-v3-local.py"
+PLAN_SH = REPO_ROOT / "plan.sh"
+PUBLISH_SH = REPO_ROOT / "publish.sh"
+SEVEN_DAYS = 7 * 86400
+MOCK_FPR = "961B79D8618A4C989D5296C9991A2D2746959E13"
+
+
+def load_local_module():
+    spec = importlib.util.spec_from_file_location("arch_v3_local", LOCAL_PY)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def make_db_tar(entries, include_files=False):
+    """Build a .tar.gz pacman db/files tarball in memory."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+        for ent in entries:
+            name = ent["name"]
+            ver = ent["ver"]
+            base = ent.get("base", name)
+            filename = ent.get("filename", f"{name}-{ver.replace(':', '.')}-x86_64.pkg.tar.zst")
+            dname = f"{name}-{ver}"
+            di = tarfile.TarInfo(dname)
+            di.type = tarfile.DIRTYPE
+            di.mode = 0o755
+            t.addfile(di)
+
+            lines = []
+            if filename is not None:
+                lines.extend(["%FILENAME%", filename, ""])
+            lines.extend(["%NAME%", name, ""])
+            if base is not None:
+                lines.extend(["%BASE%", base, ""])
+            lines.extend(["%VERSION%", ver, ""])
+            desc_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+            fi = tarfile.TarInfo(f"{dname}/desc")
+            fi.size = len(desc_bytes)
+            fi.mode = 0o644
+            t.addfile(fi, io.BytesIO(desc_bytes))
+
+            if include_files:
+                flines = ["%FILES%"] + list(ent.get("files", [f"usr/bin/{name}"])) + [""]
+                files_bytes = ("\n".join(flines) + "\n").encode("utf-8")
+                ffi = tarfile.TarInfo(f"{dname}/files")
+                ffi.size = len(files_bytes)
+                ffi.mode = 0o644
+                t.addfile(ffi, io.BytesIO(files_bytes))
+    return buf.getvalue()
+
+
+def make_pkg_tar(pkgname, pkgbase, pkgver):
+    """Build a minimal .tar.gz package containing .PKGINFO."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+        body = f"pkgname = {pkgname}\npkgbase = {pkgbase}\npkgver = {pkgver}\n".encode("utf-8")
+        ti = tarfile.TarInfo(".PKGINFO")
+        ti.size = len(body)
+        ti.mode = 0o644
+        t.addfile(ti, io.BytesIO(body))
+    return buf.getvalue()
+
+
+def db_pkg_names(db_bytes):
+    """Extract sorted %NAME% list from a pacman db tarball."""
+    names = []
+    with tarfile.open(fileobj=io.BytesIO(db_bytes), mode="r:*") as t:
+        for m in t:
+            if m.isfile() and m.name.endswith("/desc"):
+                f = t.extractfile(m)
+                assert f is not None
+                lines = f.read().decode("utf-8").splitlines()
+                for i, ln in enumerate(lines):
+                    if ln == "%NAME%" and i + 1 < len(lines):
+                        names.append(lines[i + 1])
+                        break
+    return sorted(names)
+
+
+def mock_sig(data):
+    return f"MOCKSIG:{hashlib.sha256(data).hexdigest()}\n".encode("utf-8")
+
+
+def send_http_request(mod, method, path):
+    """Invoke arch-v3-local Handler over an in-memory AF_UNIX socketpair (no network/systemd)."""
+    client_sock, server_sock = socket.socketpair()
+    exc_holder = []
+
+    def run_handler():
+        try:
+            mod.Handler(server_sock, ("127.0.0.1", 12345), None)
+        except Exception as ex:
+            exc_holder.append(ex)
+        finally:
+            server_sock.close()
+
+    thread = threading.Thread(target=run_handler, daemon=True)
+    thread.start()
+    try:
+        req = f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")
+        client_sock.sendall(req)
+        client_sock.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            chunk = client_sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        client_sock.close()
+        thread.join(timeout=5)
+    if exc_holder:
+        raise exc_holder[0]
+    raw = b"".join(chunks)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.decode("iso-8859-1").split("\r\n")
+    status = int(lines[0].split(" ", 2)[1])
+    headers = {}
+    for ln in lines[1:]:
+        k, _, v = ln.partition(":")
+        headers[k.strip().lower()] = v.strip()
+    return status, headers, body
+
+
+def write_py_shim(bin_dir, name, code):
+    py_path = bin_dir / f"_{name}.py"
+    py_path.write_text(code, encoding="utf-8")
+    sh_path = bin_dir / name
+    sh_path.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I {shlex.quote(str(py_path))} \"$@\"\n",
+        encoding="utf-8",
+    )
+    os.chmod(sh_path, 0o755)
+
+
+JQ_SHIM_CODE = r'''
+import json, sys
+
+args = sys.argv[1:]
+kv = {}
+raw_in = False
+slurp = False
+compact = False
+raw_out = False
+expr = None
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--arg":
+        kv[args[i + 1]] = args[i + 2]
+        i += 3
+        continue
+    if a.startswith("-") and len(a) > 1:
+        for ch in a[1:]:
+            if ch == "R":
+                raw_in = True
+            elif ch == "s":
+                slurp = True
+            elif ch == "c":
+                compact = True
+            elif ch == "r":
+                raw_out = True
+            elif ch == "n":
+                pass
+        i += 1
+        continue
+    expr = a
+    i += 1
+
+def dump_json(obj):
+    if compact:
+        print(json.dumps(obj, separators=(",", ":")))
+    else:
+        print(json.dumps(obj))
+
+if expr == '{base:$b, ver:$v, tag:($v | gsub(":"; "-"))}':
+    dump_json({"base": kv["b"], "ver": kv["v"], "tag": kv["v"].replace(":", "-")})
+elif expr == "." and slurp:
+    items = [json.loads(line) for line in sys.stdin if line.strip()]
+    dump_json(items)
+elif expr == 'split("\\n") | map(select(length > 0)) | unique':
+    items = sorted({line for line in sys.stdin.read().split("\n") if line})
+    dump_json(items)
+elif expr == 'split("\\n") | map(select(length > 0) | split("\\t") | {key: .[0], value: (.[1] | tonumber)}) | from_entries':
+    out = {}
+    for line in sys.stdin.read().split("\n"):
+        if line:
+            k, v = line.split("\t", 1)
+            out[k] = int(v)
+    dump_json(out)
+elif expr == ".[]" and raw_out:
+    for item in json.loads(sys.stdin.read()):
+        print(item)
+elif expr == 'to_entries[] | "\\(.key)\\t\\(.value)"' and raw_out:
+    for k, v in json.loads(sys.stdin.read()).items():
+        print(f"{k}\t{v}")
+elif expr == '.[] | "\\(.base)\\t\\(.ver)"' and raw_out:
+    for item in json.loads(sys.stdin.read()):
+        print(f"{item['base']}\t{item['ver']}")
+else:
+    sys.stderr.write(f"unsupported mock jq expr: {expr!r}\n")
+    sys.exit(2)
+'''
+
+GH_SHIM_CODE = r'''
+import json, os, shutil, sys
+from pathlib import Path
+
+rel_dir = Path(os.environ["MOCK_RELEASE_DIR"])
+log_path = Path(os.environ["MOCK_GH_LOG"])
+
+def log_ev(obj):
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
+raw = sys.argv[1:]
+args = []
+i = 0
+while i < len(raw):
+    if raw[i] == "-R":
+        i += 2
+        continue
+    args.append(raw[i])
+    i += 1
+
+if len(args) < 2 or args[0] != "release":
+    sys.exit(2)
+sub = args[1]
+if sub == "view":
+    if not rel_dir.is_dir():
+        sys.exit(1)
+    if "--json" in args:
+        for p in sorted(rel_dir.iterdir()):
+            if p.is_file():
+                print(p.name)
+    sys.exit(0)
+if sub == "create":
+    rel_dir.mkdir(parents=True, exist_ok=True)
+    log_ev({"op": "create"})
+    sys.exit(0)
+if sub == "download":
+    idx = args.index("-p")
+    name = args[idx + 1]
+    src = rel_dir / name
+    if not src.is_file():
+        sys.exit(1)
+    shutil.copyfile(src, Path(name))
+    sys.exit(0)
+if sub == "upload":
+    files = [a for a in args[3:] if a != "--clobber"]
+    rel_dir.mkdir(parents=True, exist_ok=True)
+    uploaded = []
+    for f in files:
+        p = Path(f)
+        shutil.copyfile(p, rel_dir / p.name)
+        uploaded.append(p.name)
+    log_ev({"op": "upload", "files": uploaded})
+    sys.exit(0)
+if sub == "delete-asset":
+    name = args[3]
+    target = rel_dir / name
+    if not target.is_file():
+        sys.exit(1)
+    target.unlink()
+    log_ev({"op": "delete", "asset": name})
+    sys.exit(0)
+sys.exit(2)
+'''
+
+GPG_SHIM_CODE = r'''
+import hashlib, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--import" in args:
+    data = sys.stdin.read()
+    sys.exit(0 if data.strip() else 1)
+if "--list-secret-keys" in args:
+    print("fpr:::::::::961B79D8618A4C989D5296C9991A2D2746959E13:")
+    sys.exit(0)
+if "--detach-sign" in args:
+    target = Path(args[-1])
+    h = hashlib.sha256(target.read_bytes()).hexdigest()
+    Path(str(target) + ".sig").write_text(f"MOCKSIG:{h}\n", encoding="utf-8")
+    sys.exit(0)
+if "--verify" in args:
+    sig_p, data_p = Path(args[-2]), Path(args[-1])
+    h = hashlib.sha256(data_p.read_bytes()).hexdigest()
+    sys.exit(0 if sig_p.read_text(encoding="utf-8").strip() == f"MOCKSIG:{h}" else 1)
+sys.exit(2)
+'''
+
+REPO_REMOVE_SHIM_CODE = r'''
+import io, sys, tarfile
+from pathlib import Path
+
+args = [a for a in sys.argv[1:] if a != "--"]
+db_path = Path(args[0])
+drop = set(args[1:])
+files_path = db_path.with_name(db_path.name.replace(".db.", ".files.", 1))
+
+def prune_archive(path):
+    if not path.is_file():
+        return
+    groups = {}
+    order = []
+    with tarfile.open(path, "r:*") as t:
+        for m in t:
+            top = m.name.split("/", 1)[0]
+            if top not in groups:
+                groups[top] = {"name": None, "members": []}
+                order.append(top)
+            f = t.extractfile(m) if m.isfile() else None
+            content = f.read() if f else None
+            groups[top]["members"].append((m, content))
+            if m.isfile() and m.name.endswith("/desc") and content is not None:
+                lines = content.decode("utf-8").splitlines()
+                for i, ln in enumerate(lines):
+                    if ln == "%NAME%" and i + 1 < len(lines):
+                        groups[top]["name"] = lines[i + 1]
+                        break
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as out:
+        for top in order:
+            if groups[top]["name"] in drop:
+                continue
+            for m, content in groups[top]["members"]:
+                out.addfile(m, io.BytesIO(content) if content is not None else None)
+    path.write_bytes(buf.getvalue())
+
+prune_archive(db_path)
+prune_archive(files_path)
+'''
+
+REPO_ADD_SHIM_CODE = r'''
+import io, sys, tarfile
+from pathlib import Path
+
+args = [a for a in sys.argv[1:] if a != "--"]
+db_path = Path(args[0])
+pkg_files = [Path(x) for x in args[1:]]
+files_path = db_path.with_name(db_path.name.replace(".db.", ".files.", 1))
+
+def load_existing(path):
+    by_name = {}
+    if not path.is_file():
+        return by_name
+    groups = {}
+    with tarfile.open(path, "r:*") as t:
+        for m in t:
+            top = m.name.split("/", 1)[0]
+            groups.setdefault(top, {"name": None, "members": []})
+            f = t.extractfile(m) if m.isfile() else None
+            content = f.read() if f else None
+            groups[top]["members"].append((m, content))
+            if m.isfile() and m.name.endswith("/desc") and content is not None:
+                lines = content.decode("utf-8").splitlines()
+                for i, ln in enumerate(lines):
+                    if ln == "%NAME%" and i + 1 < len(lines):
+                        groups[top]["name"] = lines[i + 1]
+                        break
+    for top, g in groups.items():
+        if g["name"]:
+            by_name[g["name"]] = (top, g["members"])
+    return by_name
+
+db_entries = load_existing(db_path)
+files_entries = load_existing(files_path)
+
+for pf in pkg_files:
+    with tarfile.open(pf, "r:*") as t:
+        f = t.extractfile(".PKGINFO")
+        assert f is not None
+        info = {}
+        for ln in f.read().decode("utf-8").splitlines():
+            if " = " in ln:
+                k, v = ln.split(" = ", 1)
+                info[k] = v
+    name, base, ver = info["pkgname"], info["pkgbase"], info["pkgver"]
+    dname = f"{name}-{ver}"
+    di = tarfile.TarInfo(dname)
+    di.type = tarfile.DIRTYPE
+    di.mode = 0o755
+    desc_bytes = f"%FILENAME%\n{pf.name}\n\n%NAME%\n{name}\n\n%BASE%\n{base}\n\n%VERSION%\n{ver}\n\n".encode("utf-8")
+    fi = tarfile.TarInfo(f"{dname}/desc")
+    fi.size = len(desc_bytes)
+    fi.mode = 0o644
+    files_bytes = f"%FILES%\nusr/bin/{name}\n\n".encode("utf-8")
+    ffi = tarfile.TarInfo(f"{dname}/files")
+    ffi.size = len(files_bytes)
+    ffi.mode = 0o644
+    db_entries[name] = (dname, [(di, None), (fi, desc_bytes)])
+    files_entries[name] = (dname, [(di, None), (fi, desc_bytes), (ffi, files_bytes)])
+
+def save_entries(path, entries):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as out:
+        for name in sorted(entries):
+            _, members = entries[name]
+            for m, content in members:
+                out.addfile(m, io.BytesIO(content) if content is not None else None)
+    path.write_bytes(buf.getvalue())
+
+save_entries(db_path, db_entries)
+save_entries(files_path, files_entries)
+'''
+
+
+class TestVersionComparison(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_local_module()
+
+    def test_v3_version_mapping(self):
+        self.assertEqual(self.mod.v3_version("1.0-1"), "1.0-1.0")
+        self.assertEqual(self.mod.v3_version("1:2.3-4"), "1:2.3-4.0")
+        self.assertEqual(self.mod.v3_version("1.0-1.1"), "1.0-1.2")
+        self.assertEqual(self.mod.v3_version("1.0-1.08"), "1.0-1.9")
+        self.assertEqual(self.mod.v3_version("1.0-1.0"), "1.0-1.1")
+        self.assertIsNone(self.mod.v3_version("1.0"))
+        self.assertIsNone(self.mod.v3_version("1.0-1.2.3"))
+
+    def test_vercmp_pkgrel_ordering(self):
+        vc = self.mod.vercmp
+        # N < N.0 < N.1 < N.2 < N+1 < 10
+        self.assertEqual(vc("1.0-1.0", "1.0-1"), 1)
+        self.assertEqual(vc("1.0-1", "1.0-1.0"), -1)
+        self.assertEqual(vc("1.0-1.0", "1.0-1.1"), -1)
+        self.assertEqual(vc("1.0-1.1", "1.0-1.0"), 1)
+        self.assertEqual(vc("1.0-1.1", "1.0-1.2"), -1)
+        self.assertEqual(vc("1.0-1.2", "1.0-2"), -1)
+        self.assertEqual(vc("1.0-2", "1.0-10"), -1)
+        # Leading zeros stripped in numeric segments
+        self.assertEqual(vc("1.0-01", "1.0-1"), 0)
+        self.assertEqual(vc("1.0-1.01", "1.0-1.1"), 0)
+        self.assertEqual(vc("1.0-1.0", "1.0-1.0"), 0)
+
+    def test_vercmp_epoch_ordering(self):
+        vc = self.mod.vercmp
+        self.assertEqual(vc("1:1.0-1", "2.0-1"), 1)
+        self.assertEqual(vc("2.0-1", "1:1.0-1"), -1)
+        self.assertEqual(vc("0:1.0-1", "1.0-1"), 0)
+        self.assertEqual(vc("2:0.1-1", "1:99.0-9"), 1)
+        self.assertEqual(vc("1:1.0-1.0", "1:1.0-1"), 1)
+        self.assertEqual(vc("1:1.0-1.0", "1:1.0-1.1"), -1)
+
+    def test_vercmp_prerelease_and_separators(self):
+        vc = self.mod.vercmp
+        self.assertEqual(vc("1.0a-1", "1.0-1"), -1)
+        self.assertEqual(vc("1.0-1", "1.0a-1"), 1)
+        self.assertEqual(vc("1.0.1-1", "1.0a-1"), 1)
+        self.assertEqual(vc("1.0..1-1", "1.0.1-1"), 1)
+        self.assertEqual(vc("1.0-1", "1.0"), 0)
+
+    def test_validsig_primary_and_subkey(self):
+        m = self.mod._validsig_matches
+        fpr = self.mod.FPR
+        sub = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        other = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+        self.assertTrue(m(f"[GNUPG:] VALIDSIG {fpr} 2026-12-13 1765650000 0 4 0 1 10 00 {fpr}\n", fpr))
+        self.assertTrue(m(f"[GNUPG:] VALIDSIG {sub} 2026-12-13 1765650000 0 4 0 1 10 00 {fpr}\n", fpr))
+        self.assertFalse(m(f"[GNUPG:] VALIDSIG {other} 2026-12-13 1765650000 0 4 0 1 10 00 {other}\n", fpr))
+
+
+class _LocalFilterBase(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_local_module()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.cache_dir = root / "cache"
+        self.sync_dir = root / "sync"
+        self.cache_dir.mkdir()
+        self.sync_dir.mkdir()
+
+        self.mod.CACHE = self.cache_dir
+        self.mod.SYNC = self.sync_dir
+        self.remote = {}
+        self.bad_sigs = set()
+
+        def fake_fetch(url, cache=None):
+            if url not in self.remote:
+                raise OSError(f"mock fetch missing {url}")
+            val = self.remote[url]
+            if isinstance(val, Exception):
+                raise val
+            if cache:
+                (self.cache_dir / cache).write_bytes(val)
+            return val
+
+        def fake_verify(data, sig):
+            if sig in self.bad_sigs:
+                return False
+            return sig == mock_sig(data)
+
+        p1 = mock.patch.object(self.mod, "fetch", side_effect=fake_fetch)
+        p2 = mock.patch.object(self.mod, "verify", side_effect=fake_verify)
+        p3 = mock.patch.object(self.mod, "log", lambda _msg: None)
+        for p in (p1, p2, p3):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def set_remote_signed(self, name, data, valid_sig=True):
+        url = self.mod.GH + name
+        self.remote[url] = data
+        self.remote[url + ".sig"] = mock_sig(data) if valid_sig else b"BADSIG"
+
+    def set_arch_dbs(self, core_entries, extra_entries, local_core=None, local_extra=None):
+        self.remote[self.mod.ARCH.format("core")] = make_db_tar(core_entries)
+        self.remote[self.mod.ARCH.format("extra")] = make_db_tar(extra_entries)
+        if local_core is not None:
+            (self.sync_dir / "core.db").write_bytes(make_db_tar(local_core))
+        if local_extra is not None:
+            (self.sync_dir / "extra.db").write_bytes(make_db_tar(local_extra))
+
+    def set_cachy_dbs(self, mapping=None):
+        defaults = {
+            "cachyos-v3": [{"name": "cachy-v3-only", "ver": "1.0-1"}],
+            "cachyos-core-v3": [{"name": "cachy-core-only", "ver": "1.0-1"}],
+            "cachyos-extra-v3": [{"name": "cachy-extra-only", "ver": "1.0-1"}],
+            "cachyos": [{"name": "cachy-base-only", "ver": "1.0-1"}],
+        }
+        if mapping:
+            defaults.update(mapping)
+        for repo, entries in defaults.items():
+            if entries is None:
+                p = self.sync_dir / f"{repo}.db"
+                if p.exists():
+                    p.unlink()
+            elif isinstance(entries, bytes):
+                (self.sync_dir / f"{repo}.db").write_bytes(entries)
+            else:
+                (self.sync_dir / f"{repo}.db").write_bytes(make_db_tar(entries))
+
+
+class TestLocalRoutingAndBoundaries(_LocalFilterBase):
+    def test_cachyos_wins_across_all_four_repos_and_fallback_to_arch_v3(self):
+        self.set_cachy_dbs({
+            "cachyos-v3": [{"name": "in-v3", "ver": "1.0-1"}],
+            "cachyos-core-v3": [{"name": "in-core-v3", "ver": "1.0-1"}],
+            "cachyos-extra-v3": [{"name": "in-extra-v3", "ver": "1.0-1"}],
+            "cachyos": [{"name": "in-base", "ver": "1.0-1"}],
+        })
+        self.set_arch_dbs(
+            core_entries=[{"name": "in-core-v3", "ver": "1.0-1"}, {"name": "mine-core", "ver": "2.0-1"}],
+            extra_entries=[
+                {"name": "in-v3", "ver": "1.0-1"},
+                {"name": "in-extra-v3", "ver": "1.0-1"},
+                {"name": "in-base", "ver": "1.0-1"},
+                {"name": "mine-extra", "ver": "3.0-2"},
+            ],
+        )
+        v3_entries = [
+            {"name": "in-v3", "ver": "1.0-1.0"},
+            {"name": "in-core-v3", "ver": "1.0-1.0"},
+            {"name": "in-extra-v3", "ver": "1.0-1.0"},
+            {"name": "in-base", "ver": "1.0-1.0"},
+            {"name": "mine-core", "ver": "2.0-1.0"},
+            {"name": "mine-extra", "ver": "3.0-2.0"},
+        ]
+        self.set_remote_signed("arch-v3.db", make_db_tar(v3_entries))
+        out = self.mod.build("db", now=1_700_000_000)
+        self.assertEqual(db_pkg_names(out), ["mine-core", "mine-extra"])
+
+    def test_cachyos_wins_split_pkgbase_atomically(self):
+        self.set_cachy_dbs({
+            "cachyos-extra-v3": [
+                {"name": "split-libs", "ver": "1.0-1"},
+                {"name": "arch-only-sub", "ver": "1.0-1"},
+            ],
+        })
+        self.set_arch_dbs(
+            core_entries=[{"name": "clean", "ver": "1.0-1"}],
+            extra_entries=[
+                {"name": "split-app", "base": "splitpkg", "ver": "1.0-1"},
+                {"name": "split-libs", "base": "splitpkg", "ver": "1.0-1"},
+                {"name": "other-app", "base": "otherpkg", "ver": "1.0-1"},
+                {"name": "arch-only-sub", "base": "otherpkg", "ver": "1.0-1"},
+            ],
+        )
+        v3_entries = [
+            {"name": "clean", "ver": "1.0-1.0"},
+            {"name": "split-app", "base": "splitpkg", "ver": "1.0-1.0"},
+            {"name": "split-libs", "base": "splitpkg", "ver": "1.0-1.0"},
+            {"name": "other-app", "base": "otherpkg", "ver": "1.0-1.0"},
+        ]
+        self.set_remote_signed("arch-v3.db", make_db_tar(v3_entries))
+        out = self.mod.build("db", now=1_700_000_000)
+        self.assertEqual(db_pkg_names(out), ["clean"])
+
+    def test_exact_7_day_boundary_lagged_package(self):
+        t0 = 1_700_000_000
+        self.set_cachy_dbs()
+        self.set_arch_dbs(
+            core_entries=[{"name": "exact", "ver": "1.0-1"}],
+            extra_entries=[
+                {"name": "lagged", "base": "lagged", "ver": "2.0-1"},
+                {"name": "lagged-lib", "base": "lagged", "ver": "2.0-1"},
+            ],
+        )
+        v3_entries = [
+            {"name": "exact", "ver": "1.0-1.0"},
+            {"name": "lagged", "base": "lagged", "ver": "1.0-1.0"},
+            {"name": "lagged-lib", "base": "lagged", "ver": "1.0-1.0"},
+        ]
+        self.set_remote_signed("arch-v3.db", make_db_tar(v3_entries))
+        state_at_boundary = (
+            f"# generated {t0 + SEVEN_DAYS}\n"
+            f"exact 1.0-1 ok\n"
+            f"lagged 1.0-1 ok {t0}\n"
+        ).encode("utf-8")
+        self.set_remote_signed("state.txt", state_at_boundary)
+
+        # Exactly 7 days (604800 s) => still allowed in arch-v3
+        out_exact = self.mod.build("db", now=t0 + SEVEN_DAYS)
+        self.assertEqual(db_pkg_names(out_exact), ["exact", "lagged", "lagged-lib"])
+
+        # 7 days + 1 second (604801 s) => stale => official Arch (dropped from arch-v3)
+        state_after = (
+            f"# generated {t0 + SEVEN_DAYS + 1}\n"
+            f"exact 1.0-1 ok\n"
+            f"lagged 1.0-1 ok {t0}\n"
+        ).encode("utf-8")
+        self.set_remote_signed("state.txt", state_after)
+        out_over = self.mod.build("db", now=t0 + SEVEN_DAYS + 1)
+        self.assertEqual(db_pkg_names(out_over), ["exact"])
+
+    def test_exact_7_day_boundary_state_freshness(self):
+        t0 = 1_700_000_000
+        self.set_cachy_dbs()
+        self.set_arch_dbs(
+            core_entries=[{"name": "exact", "ver": "1.0-1"}],
+            extra_entries=[{"name": "lagged", "ver": "2.0-1"}],
+        )
+        self.set_remote_signed("arch-v3.db", make_db_tar([
+            {"name": "exact", "ver": "1.0-1.0"},
+            {"name": "lagged", "ver": "1.0-1.0"},
+        ]))
+        state_bytes = (
+            f"# generated {t0}\n"
+            f"lagged 1.0-1 ok {t0 + 100}\n"
+        ).encode("utf-8")
+        self.set_remote_signed("state.txt", state_bytes)
+
+        # state.txt age == 7 days => fresh, lagged kept
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0 + SEVEN_DAYS)), ["exact", "lagged"])
+        # state.txt age == 7 days + 1 s => stale, strict mode only (lagged dropped, exact kept)
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0 + SEVEN_DAYS + 1)), ["exact"])
+
+    def test_epoch_point_pkgrel_ahead_and_local_mirror_routing(self):
+        t0 = 1_700_000_000
+        self.set_cachy_dbs()
+        self.set_arch_dbs(
+            core_entries=[
+                {"name": "ep-ok", "ver": "1:3.7.0-1"},
+                {"name": "pt-lag", "ver": "1.0-1.1"},
+                {"name": "ep-lag", "ver": "1:1.0-1"},
+                {"name": "ahead", "ver": "1.0-1"},
+                {"name": "local-ahead", "ver": "1.0-1"},
+            ],
+            extra_entries=[{"name": "placeholder", "ver": "1.0-1"}],
+            local_core=[{"name": "local-ahead", "ver": "2.0-1"}],
+        )
+        self.set_remote_signed("arch-v3.db", make_db_tar([
+            {"name": "ep-ok", "ver": "1:3.7.0-1.0"},
+            {"name": "pt-lag", "ver": "1.0-1.0"},
+            {"name": "ep-lag", "ver": "2.0-1.0"},
+            {"name": "ahead", "ver": "2.0-1.0"},
+            {"name": "local-ahead", "ver": "1.0-1.0"},
+        ]))
+        state_bytes = (
+            f"# generated {t0}\n"
+            f"pt-lag 1.0-1 ok {t0 - 100}\n"
+            f"ep-lag 2.0-1 ok {t0 - 100}\n"
+            f"ahead 2.0-1 ok {t0 - 100}\n"
+        ).encode("utf-8")
+        self.set_remote_signed("state.txt", state_bytes)
+        out = self.mod.build("db", now=t0)
+        # ep-ok exact; pt-lag (1.0-1.0 < 1.0-1.1) and ep-lag (2.0-1.0 < 1:1.0-1) kept <=7d;
+        # ahead (2.0-1.0 > 1.0-1) and local-ahead (no outdated_since for newer local mirror) dropped.
+        self.assertEqual(db_pkg_names(out), ["ep-lag", "ep-ok", "pt-lag"])
+
+    def test_http_handler_routing_redirect_head_and_error_preserves_served(self):
+        t0 = 1_700_000_000
+        self.set_cachy_dbs({"cachyos-v3": [{"name": "cachy-pkg", "ver": "1.0-1"}]})
+        self.set_arch_dbs(
+            core_entries=[{"name": "good", "ver": "1.0-1"}],
+            extra_entries=[{"name": "cachy-pkg", "ver": "1.0-1"}, {"name": "old", "ver": "2.0-1"}],
+        )
+        v3 = [
+            {"name": "good", "ver": "1.0-1.0", "filename": "good-1.0-1.0-x86_64.pkg.tar.zst"},
+            {"name": "cachy-pkg", "ver": "1.0-1.0", "filename": "cachy-pkg-1.0-1.0-x86_64.pkg.tar.zst"},
+            {"name": "old", "ver": "1.0-1.0", "filename": "old-1.0-1.0-x86_64.pkg.tar.zst"},
+        ]
+        self.set_remote_signed("arch-v3.db", make_db_tar(v3))
+        self.set_remote_signed("arch-v3.files", make_db_tar(v3, include_files=True))
+        self.set_remote_signed("state.txt", f"# generated {t0}\nold 1.0-1 ok {t0 - SEVEN_DAYS - 10}\n".encode())
+
+        with mock.patch.object(self.mod.time, "time", return_value=t0):
+            status, _, body = send_http_request(self.mod, "GET", "/arch-v3.db")
+            self.assertEqual(status, 200)
+            self.assertEqual(db_pkg_names(body), ["good"])
+
+            status, _, fbody = send_http_request(self.mod, "GET", "/arch-v3.files")
+            self.assertEqual(status, 200)
+            self.assertEqual(db_pkg_names(fbody), ["good"])
+
+            # Allowed package and .sig => 302 to GH
+            for fname in ("good-1.0-1.0-x86_64.pkg.tar.zst", "good-1.0-1.0-x86_64.pkg.tar.zst.sig"):
+                st, hdrs, rbody = send_http_request(self.mod, "GET", f"/{fname}")
+                self.assertEqual(st, 302)
+                self.assertEqual(hdrs["location"], self.mod.GH + fname)
+                self.assertEqual(rbody, b"")
+
+            # Dropped packages and unknown paths => 404
+            for bad in ("/cachy-pkg-1.0-1.0-x86_64.pkg.tar.zst", "/old-1.0-1.0-x86_64.pkg.tar.zst", "/nope"):
+                st, _, _ = send_http_request(self.mod, "GET", bad)
+                self.assertEqual(st, 404)
+
+            # HEAD does not wipe served.json
+            st, hdrs, hbody = send_http_request(self.mod, "HEAD", "/arch-v3.db")
+            self.assertEqual(st, 200)
+            self.assertEqual(hbody, b"")
+            self.assertGreater(int(hdrs["content-length"]), 0)
+
+            # Upstream failure returns valid empty db and preserves served allow-list for active downloads
+            self.remote[self.mod.GH + "arch-v3.db"] = OSError("network down")
+            st, _, ebody = send_http_request(self.mod, "GET", "/arch-v3.db")
+            self.assertEqual(st, 200)
+            self.assertEqual(db_pkg_names(ebody), [])
+
+            st, hdrs, _ = send_http_request(self.mod, "GET", "/good-1.0-1.0-x86_64.pkg.tar.zst")
+            self.assertEqual(st, 302)
+            self.assertEqual(hdrs["location"], self.mod.GH + "good-1.0-1.0-x86_64.pkg.tar.zst")
+
+
+class TestLocalFailSafeCorruptMissing(_LocalFilterBase):
+    def _setup_valid_base(self):
+        self.set_cachy_dbs()
+        self.set_arch_dbs(
+            core_entries=[{"name": "exact", "ver": "1.0-1"}],
+            extra_entries=[{"name": "lagged", "ver": "2.0-1"}],
+        )
+        self.set_remote_signed("arch-v3.db", make_db_tar([
+            {"name": "exact", "ver": "1.0-1.0"},
+            {"name": "lagged", "ver": "1.0-1.0"},
+        ]))
+
+    def test_upstream_db_error_serves_empty_db(self):
+        self._setup_valid_base()
+        self.remote[self.mod.GH + "arch-v3.db"] = OSError("timeout")
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=1_700_000_000)), [])
+
+    def test_invalid_db_signature_serves_empty_db(self):
+        self._setup_valid_base()
+        self.set_remote_signed("arch-v3.db", make_db_tar([{"name": "exact", "ver": "1.0-1.0"}]), valid_sig=False)
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=1_700_000_000)), [])
+
+    def test_corrupt_upstream_db_serves_empty_db(self):
+        self._setup_valid_base()
+        self.set_remote_signed("arch-v3.db", b"not-a-valid-tarball")
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=1_700_000_000)), [])
+
+    def test_path_traversal_member_rejected_serves_empty_db(self):
+        self._setup_valid_base()
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as t:
+            ti = tarfile.TarInfo("../desc")
+            data = b"%NAME%\nevil\n%VERSION%\n1.0-1.0\n"
+            ti.size = len(data)
+            t.addfile(ti, io.BytesIO(data))
+        self.set_remote_signed("arch-v3.db", buf.getvalue())
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=1_700_000_000)), [])
+
+    def test_corrupt_arch_db_serves_empty_db(self):
+        self._setup_valid_base()
+        self.remote[self.mod.ARCH.format("core")] = b"corrupt-arch-db"
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=1_700_000_000)), [])
+
+    def test_missing_or_corrupt_cachyos_db_serves_empty_db(self):
+        self._setup_valid_base()
+        for repo in self.mod.CACHYOS_REPOS:
+            self.set_cachy_dbs({repo: None})
+            self.assertEqual(db_pkg_names(self.mod.build("db", now=1_700_000_000)), [], f"missing {repo}")
+            self.set_cachy_dbs({repo: b"corrupt-cachy-db"})
+            self.assertEqual(db_pkg_names(self.mod.build("db", now=1_700_000_000)), [], f"corrupt {repo}")
+
+    def test_missing_invalid_corrupt_future_or_mismatched_state_drops_lagged(self):
+        t0 = 1_700_000_000
+        self._setup_valid_base()
+        # 1. Missing state.txt
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
+        # 2. Invalid signature on state.txt
+        self.set_remote_signed("state.txt", f"# generated {t0}\nlagged 1.0-1 ok {t0}\n".encode(), valid_sig=False)
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
+        # 3. Corrupt state.txt (missing # generated)
+        self.set_remote_signed("state.txt", f"lagged 1.0-1 ok {t0}\n".encode())
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
+        # 4. Future # generated beyond skew tolerance
+        self.set_remote_signed("state.txt", f"# generated {t0 + 1000}\nlagged 1.0-1 ok {t0}\n".encode())
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
+        # 5. state.txt ok_ver does not match v3db build
+        self.set_remote_signed("state.txt", f"# generated {t0}\nlagged 1.5-1 ok {t0}\n".encode())
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
+
+
+class TestPlanCachyAndLag(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.arch_dir = self.root / "arch"
+        self.cachy_dir = self.root / "cachy"
+        self.bin_dir = self.root / "bin"
+        for d in (self.arch_dir, self.cachy_dir, self.bin_dir):
+            d.mkdir()
+        if shutil.which("jq") is None:
+            write_py_shim(self.bin_dir, "jq", JQ_SHIM_CODE)
+
+    def _write_default_cachy(self, overrides=None):
+        repos = {
+            "cachyos-v3": [{"name": "cv3-pkg", "ver": "1.0-1"}],
+            "cachyos-core-v3": [{"name": "ccore-pkg", "ver": "1.0-1"}],
+            "cachyos-extra-v3": [{"name": "cextra-pkg", "ver": "1.0-1"}],
+            "cachyos": [{"name": "cbase-pkg", "ver": "1.0-1"}],
+        }
+        if overrides:
+            repos.update(overrides)
+        for repo, entries in repos.items():
+            p = self.cachy_dir / f"{repo}.db"
+            if entries is None:
+                if p.exists():
+                    p.unlink()
+            elif isinstance(entries, bytes):
+                p.write_bytes(entries)
+            else:
+                p.write_bytes(make_db_tar(entries))
+
+    def _run_plan(self, packages, state_text, now, today="2026-12-13", retry=""):
+        pkg_file = self.root / "packages.txt"
+        pkg_file.write_text("\n".join(packages) + "\n", encoding="utf-8")
+        state_file = self.root / "state.txt"
+        if state_text is not None:
+            state_file.write_text(state_text, encoding="utf-8")
+        elif state_file.exists():
+            state_file.unlink()
+        out_file = self.root / "github_output.txt"
+        if out_file.exists():
+            out_file.unlink()
+        env = {
+            "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "SKIP_PACMAN_INSTALL": "1",
+            "ARCH_SYNC_DIR": str(self.arch_dir),
+            "CACHY_DB_DIR": str(self.cachy_dir),
+            "STATE_FILE": str(state_file),
+            "PACKAGES_FILE": str(pkg_file),
+            "GITHUB_OUTPUT": str(out_file),
+            "NOW": str(now),
+            "TODAY": today,
+            "RETRY": retry,
+        }
+        res = subprocess.run(["bash", str(PLAN_SH)], cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
+        outputs = {}
+        if out_file.is_file():
+            for ln in out_file.read_text(encoding="utf-8").splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    outputs[k] = v
+        return res, outputs
+
+    def test_cachyos_excludes_pkgbase_by_subpkg_and_prunes_existing(self):
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([
+            {"name": "keepme", "ver": "1.0-1"},
+        ]))
+        (self.arch_dir / "extra.db").write_bytes(make_db_tar([
+            {"name": "spl-main", "base": "spl", "ver": "2.0-1"},
+            {"name": "spl-sub", "base": "spl", "ver": "2.0-1"},
+        ]))
+        self._write_default_cachy({"cachyos-extra-v3": [{"name": "spl-sub", "ver": "2.0-1"}]})
+        now = 1_700_000_000
+        state = f"# generated {now}\nspl 1.0-1 ok\n"
+        res, out = self._run_plan(["keepme", "spl"], state, now=now)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual([x["base"] for x in json.loads(out["need"])], ["keepme"])
+        self.assertEqual(json.loads(out["stale"]), ["spl"])
+        self.assertEqual(json.loads(out["drop"]), ["spl"])
+        self.assertEqual(out["sync_state"], "true")
+
+    def test_cachyos_missing_corrupt_or_empty_fails_closed(self):
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([{"name": "keepme", "ver": "1.0-1"}]))
+        (self.arch_dir / "extra.db").write_bytes(make_db_tar([{"name": "other", "ver": "1.0-1"}]))
+        now = 1_700_000_000
+        for label, override in [
+            ("missing", {"cachyos": None}),
+            ("corrupt", {"cachyos-v3": b"garbage-not-tar"}),
+            ("empty", {"cachyos-core-v3": []}),
+        ]:
+            self._write_default_cachy(override)
+            res, out = self._run_plan(["keepme"], f"# generated {now}\n", now=now)
+            self.assertNotEqual(res.returncode, 0, f"expected fail-closed on {label}")
+            self.assertEqual(out, {}, f"must not emit outputs on {label}")
+
+    def test_exact_7_day_boundary_and_clock_never_resets(self):
+        t0 = 1_700_000_000
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([{"name": "foo", "ver": "2.0-1"}]))
+        (self.arch_dir / "extra.db").write_bytes(make_db_tar([{"name": "bar", "ver": "1.0-1"}]))
+        self._write_default_cachy()
+
+        # Day 0: first divergence records outdated_since=t0, keeps published (not pruned)
+        res, out = self._run_plan(["foo", "bar"], f"# generated {t0}\nfoo 1.0-1 ok\nbar 1.0-1 ok\n", now=t0)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(out["stale"]), [])
+        self.assertEqual(json.loads(out["outdated"]), {"foo": t0})
+        self.assertEqual([x["base"] for x in json.loads(out["need"])], ["foo"])
+        self.assertEqual(out["sync_state"], "true")
+
+        # Day 5: Arch bumps foo again to 2.1-1 => outdated_since stays t0 (never resets)
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([{"name": "foo", "ver": "2.1-1"}]))
+        t5 = t0 + 5 * 86400
+        state5 = f"# generated {t5}\nfoo 1.0-1 ok {t0}\nfoo 2.0-1 failed 2026-12-13\nbar 1.0-1 ok\n"
+        res, out = self._run_plan(["foo", "bar"], state5, now=t5)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(out["stale"]), [])
+        self.assertEqual(json.loads(out["outdated"]), {"foo": t0})
+        self.assertEqual(json.loads(out["need"]), [{"base": "foo", "ver": "2.1-1", "tag": "2.1-1"}])
+
+        # Exact 7 days (t0 + 604800): still NOT pruned
+        t7 = t0 + SEVEN_DAYS
+        state7 = f"# generated {t7}\nfoo 1.0-1 ok {t0}\nfoo 2.1-1 failed 2026-12-13\nbar 1.0-1 ok\n"
+        res, out = self._run_plan(["foo", "bar"], state7, now=t7)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(out["stale"]), [])
+        self.assertEqual(json.loads(out["outdated"]), {"foo": t0})
+
+        # 7 days + 1 second (t0 + 604801): PRUNED!
+        res, out = self._run_plan(["foo", "bar"], state7, now=t7 + 1)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(out["stale"]), ["foo"])
+        self.assertEqual(json.loads(out["outdated"]), {})
+        self.assertEqual(out["sync_state"], "true")
+
+    def test_split_pkgbase_version_selection_and_orphan_cleanup(self):
+        t0 = 1_700_000_000
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([
+            {"name": "perf", "base": "linux-tools", "ver": "6.12-1"},
+            {"name": "cpupower", "base": "linux-tools", "ver": "6.12-1"},
+            {"name": "turbostat", "base": "linux-tools", "ver": "6.12-1"},
+            {"name": "usbip", "base": "linux-tools", "ver": "1:2.0-1"},
+        ]))
+        (self.arch_dir / "extra.db").write_bytes(make_db_tar([{"name": "okpkg", "ver": "1.0-1"}]))
+        self._write_default_cachy()
+        state = (
+            f"# generated {t0}\n"
+            f"gone-from-arch 1.0-1 ok\n"
+            f"leaked-failed 1.0-1 failed 2026-12-10\n"
+        )
+        res, out = self._run_plan(["linux-tools", "gone-from-arch"], state, now=t0)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(out["need"]), [{"base": "linux-tools", "ver": "6.12-1", "tag": "6.12-1"}])
+        self.assertEqual(json.loads(out["stale"]), ["gone-from-arch"])
+        self.assertEqual(json.loads(out["drop"]), ["gone-from-arch", "leaked-failed"])
+
+
+class TestPublishPruneAndSafety(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.bin_dir = self.root / "bin"
+        self.rel_dir = self.root / "release_assets"
+        self.work_dir = self.root / "work"
+        self.gh_log = self.root / "gh.jsonl"
+        for d in (self.bin_dir, self.rel_dir, self.work_dir):
+            d.mkdir()
+        write_py_shim(self.bin_dir, "gh", GH_SHIM_CODE)
+        write_py_shim(self.bin_dir, "gpg", GPG_SHIM_CODE)
+        write_py_shim(self.bin_dir, "repo-remove", REPO_REMOVE_SHIM_CODE)
+        write_py_shim(self.bin_dir, "repo-add", REPO_ADD_SHIM_CODE)
+        if shutil.which("jq") is None:
+            write_py_shim(self.bin_dir, "jq", JQ_SHIM_CODE)
+
+    def _put_signed_asset(self, name, data):
+        (self.rel_dir / name).write_bytes(data)
+        (self.rel_dir / f"{name}.sig").write_bytes(mock_sig(data))
+
+    def _run_publish(self, extra_env):
+        # Fresh repo/ working subdir per invocation, mimicking a fresh CI job checkout
+        repo_sub = self.work_dir / "repo"
+        if repo_sub.exists():
+            shutil.rmtree(repo_sub)
+        env = {
+            "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "SKIP_PACMAN_INSTALL": "1",
+            "GITHUB_REPOSITORY": "owner/arch-v3-repo",
+            "GPG_PRIVATE_KEY": "MOCK-PRIVATE-KEY",
+            "MOCK_RELEASE_DIR": str(self.rel_dir),
+            "MOCK_GH_LOG": str(self.gh_log),
+        }
+        env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(PUBLISH_SH)],
+            cwd=self.work_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_prune_drops_old_packages_cleanly_with_24h_grace(self):
+        entries = [
+            {"name": "keeppkg", "base": "keeppkg", "ver": "1.0-1.0", "filename": "keeppkg-1.0-1.0-x86_64.pkg.tar.zst"},
+            {"name": "oldpkg", "base": "oldpkg", "ver": "1.0-1.0", "filename": "oldpkg-1.0-1.0-x86_64.pkg.tar.zst"},
+            {"name": "oldpkg-libs", "base": "oldpkg", "ver": "1.0-1.0", "filename": "oldpkg-libs-1.0-1.0-x86_64.pkg.tar.zst"},
+        ]
+        self._put_signed_asset("arch-v3.db", make_db_tar(entries))
+        self._put_signed_asset("arch-v3.files", make_db_tar(entries, include_files=True))
+        for e in entries:
+            self._put_signed_asset(e["filename"], make_pkg_tar(e["name"], e["base"], e["ver"]))
+        state0 = (
+            "# generated 1000\n"
+            "activefail 3.0-1 failed 2026-12-12\n"
+            "failonly 1.0-1 failed 2026-12-10\n"
+            "keeppkg 1.0-1 ok\n"
+            "oldpkg 1.0-1 ok 1000\n"
+        ).encode("utf-8")
+        self._put_signed_asset("state.txt", state0)
+
+        # Prune oldpkg (stale+drop) and failonly (drop), mark keeppkg outdated since 2000
+        res = self._run_publish({
+            "PRUNE": "1",
+            "STALE": '["oldpkg"]',
+            "DROP": '["oldpkg","failonly"]',
+            "OUTDATED": '{"keeppkg":2000}',
+            "NOW": "2000",
+            "TODAY": "2026-12-13",
+            "GRACE_SECONDS": "86400",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["keeppkg"])
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.files").read_bytes()), ["keeppkg"])
+
+        state1 = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertEqual((self.rel_dir / "state.txt.sig").read_bytes(), mock_sig(state1.encode("utf-8")))
+        self.assertIn("# generated 2000\n", state1)
+        self.assertIn("keeppkg 1.0-1 ok 2000\n", state1)
+        self.assertIn("activefail 3.0-1 failed 2026-12-12\n", state1)
+        self.assertNotIn("oldpkg 1.0-1", state1)
+        self.assertNotIn("failonly ", state1)
+        # Old package assets retained for 24 h grace period
+        for fn in ("oldpkg-1.0-1.0-x86_64.pkg.tar.zst", "oldpkg-libs-1.0-1.0-x86_64.pkg.tar.zst"):
+            self.assertTrue((self.rel_dir / fn).is_file())
+            self.assertIn(f"# grace {fn} 88400\n", state1)
+
+        # 1 second before deadline: still retained
+        res = self._run_publish({
+            "PRUNE": "1",
+            "STALE": "[]",
+            "DROP": "[]",
+            "OUTDATED": '{"keeppkg":2000}',
+            "NOW": "88399",
+            "TODAY": "2026-12-14",
+            "GRACE_SECONDS": "86400",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((self.rel_dir / "oldpkg-1.0-1.0-x86_64.pkg.tar.zst").is_file())
+
+        # At exact 24 h deadline (88400): expired orphans deleted cleanly, keeppkg untouched
+        res = self._run_publish({
+            "PRUNE": "1",
+            "STALE": "[]",
+            "DROP": "[]",
+            "OUTDATED": '{"keeppkg":2000}',
+            "NOW": "88400",
+            "TODAY": "2026-12-14",
+            "GRACE_SECONDS": "86400",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for fn in (
+            "oldpkg-1.0-1.0-x86_64.pkg.tar.zst",
+            "oldpkg-1.0-1.0-x86_64.pkg.tar.zst.sig",
+            "oldpkg-libs-1.0-1.0-x86_64.pkg.tar.zst",
+            "oldpkg-libs-1.0-1.0-x86_64.pkg.tar.zst.sig",
+        ):
+            self.assertFalse((self.rel_dir / fn).exists(), f"{fn} should be deleted after grace")
+        self.assertTrue((self.rel_dir / "keeppkg-1.0-1.0-x86_64.pkg.tar.zst").is_file())
+        self.assertNotIn("# grace oldpkg", (self.rel_dir / "state.txt").read_text(encoding="utf-8"))
+
+        # Pruning the last remaining package leaves a valid empty db cleanly
+        res = self._run_publish({
+            "PRUNE": "1",
+            "STALE": '["keeppkg"]',
+            "DROP": '["keeppkg"]',
+            "OUTDATED": "{}",
+            "NOW": "90000",
+            "TODAY": "2026-12-14",
+            "GRACE_SECONDS": "0",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), [])
+        self.assertFalse((self.rel_dir / "keeppkg-1.0-1.0-x86_64.pkg.tar.zst").exists())
+
+    def test_publish_failed_preserves_lagged_ok_and_success_drops_removed_subpkg(self):
+        entries = [
+            {"name": "keeppkg", "base": "keeppkg", "ver": "1.0-1.0", "filename": "keeppkg-1.0-1.0-x86_64.pkg.tar.zst"},
+            {"name": "spl", "base": "spl", "ver": "1.0-1.0", "filename": "spl-1.0-1.0-x86_64.pkg.tar.zst"},
+            {"name": "spl-old", "base": "spl", "ver": "1.0-1.0", "filename": "spl-old-1.0-1.0-x86_64.pkg.tar.zst"},
+        ]
+        self._put_signed_asset("arch-v3.db", make_db_tar(entries))
+        self._put_signed_asset("arch-v3.files", make_db_tar(entries, include_files=True))
+        for e in entries:
+            self._put_signed_asset(e["filename"], make_pkg_tar(e["name"], e["base"], e["ver"]))
+        self._put_signed_asset(
+            "state.txt",
+            b"# generated 1000\nkeeppkg 1.0-1 ok 1000\nspl 1.0-1 ok 1000\n",
+        )
+
+        # spl succeeds (only 'spl', dropping 'spl-old'); keeppkg fails (no artifact dir)
+        spl_dir = self.work_dir / "pkgs" / "pkg-spl"
+        spl_dir.mkdir(parents=True)
+        (spl_dir / "spl-2.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("spl", "spl", "2.0-1.0"))
+
+        res = self._run_publish({
+            "NEED": '[{"base":"keeppkg","ver":"2.0-1","tag":"2.0-1"},{"base":"spl","ver":"2.0-1","tag":"2.0-1"}]',
+            "OUTDATED": '{"keeppkg":1000,"spl":1000}',
+            "NOW": "2000",
+            "TODAY": "2026-12-13",
+            "GRACE_SECONDS": "86400",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # spl-old dropped, spl updated, lagged keeppkg still served!
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["keeppkg", "spl"])
+        state = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn("keeppkg 1.0-1 ok 1000\n", state)
+        self.assertIn("keeppkg 2.0-1 failed 2026-12-13\n", state)
+        self.assertIn("spl 2.0-1 ok\n", state)
+        self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "keeppkg 2.0-1 new\n")
+
+    def test_repo_wipe_guard_aborts_on_inconsistent_assets(self):
+        # Only arch-v3.db present, arch-v3.files missing => must abort, never wipe
+        self._put_signed_asset("arch-v3.db", make_db_tar([{"name": "keeppkg", "ver": "1.0-1.0"}]))
+        self._put_signed_asset("keeppkg-1.0-1.0-x86_64.pkg.tar.zst", make_pkg_tar("keeppkg", "keeppkg", "1.0-1.0"))
+        self._put_signed_asset("state.txt", b"# generated 1000\nkeeppkg 1.0-1 ok\n")
+        res = self._run_publish({"PRUNE": "1", "STALE": "[]", "DROP": "[]", "NOW": "2000", "TODAY": "2026-12-13"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue((self.rel_dir / "keeppkg-1.0-1.0-x86_64.pkg.tar.zst").is_file())
+
+        # Both db and files missing while state.txt lists ok build => must abort
+        (self.rel_dir / "arch-v3.db").unlink()
+        (self.rel_dir / "arch-v3.db.sig").unlink()
+        res = self._run_publish({"PRUNE": "1", "STALE": "[]", "DROP": "[]", "NOW": "2000", "TODAY": "2026-12-13"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue((self.rel_dir / "keeppkg-1.0-1.0-x86_64.pkg.tar.zst").is_file())
+
+    def test_artifact_spoofing_rejected(self):
+        self._put_signed_asset("state.txt", b"# generated 1000\n")
+        spoof_dir = self.work_dir / "pkgs" / "pkg-foo"
+        spoof_dir.mkdir(parents=True)
+        (spoof_dir / "systemd-1.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("systemd", "systemd", "1.0-1.0"))
+        res = self._run_publish({
+            "NEED": '[{"base":"foo","ver":"1.0-1","tag":"1.0-1"}]',
+            "NOW": "2000",
+            "TODAY": "2026-12-13",
+        })
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse((self.rel_dir / "systemd-1.0-1.0-x86_64.pkg.tar.zst").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

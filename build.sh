@@ -55,12 +55,22 @@ while IFS=$'\t' read -r b tool args; do
   chmod 755 "/usr/local/bin/$tool"; echo "buildopts: $tool += $args"; want_opts=1
 done < <(grep -v '^#' "$conf")
 
-# pkgrel N -> N.1, N.M -> N.(M+1) (as ALHP: replace, never append): our build
-# sorts just above Arch's identical version; staleness is tracked in state.txt
-rel=$(sed -nE 's/^pkgrel=([0-9]+(\.[0-9]+)?)[[:space:]]*$/\1/p' PKGBUILD)
+# pkgrel N -> N.0, N.M -> N.(M+1): makepkg requires a single decimal point;
+# N.0 sorts above Arch's N and strictly below Arch's N.1 point rebuilds.
+rel=$(awk '
+  /^[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\(\)/ { exit }
+  /^pkgrel=/ {
+    v = substr($0, 8)
+    sub(/[[:space:]]*(#.*)?$/, "", v)
+    if (v ~ /^"[^"]*"$/ || v ~ /^\047[^\047]*\047$/) v = substr(v, 2, length(v) - 2)
+    if (v ~ /^[0-9]+(\.[0-9]+)?$/) { print v; exit }
+    exit 1
+  }
+' PKGBUILD)
 [ -n "$rel" ] || { echo "unsupported pkgrel line" >&2; exit 1; }
-if [[ $rel == *.* ]]; then new="${rel%.*}.$(( ${rel#*.} + 1 ))"; else new="$rel.1"; fi
-sed -i "s/^pkgrel=.*/pkgrel=$new/" PKGBUILD
+if [[ $rel == *.* ]]; then new="${rel%.*}.$(( 10#${rel#*.} + 1 ))"; else new="$rel.0"; fi
+awk -v new="$new" '!done && /^pkgrel=/ { print "pkgrel=" new; done=1; next } { print }' PKGBUILD > PKGBUILD.tmp
+mv PKGBUILD.tmp PKGBUILD
 echo "pkgrel $rel -> $new"
 
 # sources are verified by the checksums in Arch's PKGBUILD; upstream PGP
@@ -81,5 +91,8 @@ if [ -n "${want_opts:-}" ] && [ ! -e /tmp/buildopts-used ]; then
   echo "buildopts.conf entry for $base was never applied" >&2; exit 1
 fi
 # ':' (epoch) is invalid in artifact and release asset names; pacman uses %FILENAME% from the db
-for f in ./*.pkg.tar.zst; do mv "$f" "$out/$(basename "${f//:/.}")"; done
+shopt -s nullglob
+pkgs=(./*.pkg.tar.zst)
+(( ${#pkgs[@]} > 0 )) || { echo "no .pkg.tar.zst produced" >&2; exit 1; }
+for f in "${pkgs[@]}"; do mv -- "$f" "$out/$(basename "${f//:/.}")"; done
 ls -l "$out"

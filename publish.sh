@@ -1,82 +1,374 @@
 #!/bin/bash
 # CI: update the pacman repo stored as assets of the GitHub release "repo".
-# state.txt (asset): "<pkgbase> <arch-version-built-from> ok|failed [<last attempt, UTC date>]" per line.
-# 1. Removes all packages of the pkgbases in $CHANGED (outdated or dropped) from
-#    db + state, so pacman falls back to Arch at once (PRUNE=1 runs before builds).
-# 2. Adds builds from ./pkgs/pkg-<base>/; bases in $NEED without a build are
-#    recorded as failed for that Arch version (retried once per UTC day, and on push/manual runs).
-#    Only a failure of a pkgbase whose previous state was not "failed" turns the run red (failures.txt).
-# Upload order: packages + signatures, then state, then db; orphans deleted last.
+# state.txt (signed with state.txt.sig):
+#   # generated <utc-epoch>
+#   # grace <asset> <delete-after-utc-epoch>
+#   <pkgbase> <arch-version> ok [<outdated-since-utc-epoch>]
+#   <pkgbase> <arch-version> failed <YYYY-MM-DD>
+# 1. PRUNE=1: removes pkgbases in $STALE from db + ok state, removes $DROP from all state,
+#    persists $OUTDATED timestamps, refreshes signed state.txt, and deletes expired grace assets.
+# 2. Publish (PRUNE empty): adds verified builds from ../pkgs/pkg-<base>/ (replacing old subpackages
+#    of each succeeded pkgbase); failed builds keep any still-valid (<= 7d) ok build intact and record
+#    a failed entry (retried once per UTC day and on push/manual runs).
+# Upload order: packages + signatures, then state + sig, then files + sig, then db + sig;
+# replaced/removed package assets are retained for GRACE_SECONDS (default 24h) before deletion.
 set -euo pipefail
 R=arch-v3 T=repo
-pacman -Syu --noconfirm --needed github-cli jq
+NOW=${NOW:-$(date -u +%s)}
+TODAY=${TODAY:-$(date -u -d "@$NOW" +%F)}
+GRACE_SECONDS=${GRACE_SECONDS:-86400}
+STALE=${STALE:-[]}
+DROP=${DROP:-[]}
+NEED=${NEED:-[]}
+
+if [ -z "${SKIP_PACMAN_INSTALL:-}" ]; then
+  pacman -Syu --noconfirm --needed github-cli jq
+fi
 gh() { command gh "$@" -R "$GITHUB_REPOSITORY"; }
 
-gpg --batch --import <<<"$GPG_PRIVATE_KEY"
+printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
 KEY=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
-sign() { gpg --batch --yes -u "$KEY" --detach-sign "$1"; }
+[ -n "$KEY" ] || { echo "ERROR: no secret GPG key imported" >&2; exit 1; }
+sign() { gpg --batch --yes -u "$KEY" --detach-sign -- "$1"; }
+verify_sig() { gpg --batch --verify -- "$1" "$2"; }
+
+v3_version() {
+  local av=$1 prefix rel
+  [[ $av == *-* ]] || return 1
+  prefix=${av%-*}
+  rel=${av##*-}
+  if [[ $rel =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+    printf '%s-%s.%d\n' "$prefix" "${BASH_REMATCH[1]}" "$(( 10#${BASH_REMATCH[2]} + 1 ))"
+  elif [[ $rel =~ ^[0-9]+$ ]]; then
+    printf '%s-%s.0\n' "$prefix" "$rel"
+  else
+    return 1
+  fi
+}
+
+db_descs() {
+  local db=$1 entries
+  if command -v bsdtar >/dev/null 2>&1; then
+    entries=$(bsdtar -tf "$db") || return 1
+    grep -q '/desc$' <<<"$entries" || return 0
+    bsdtar -xOf "$db" '*/desc'
+  else
+    entries=$(tar -tf "$db") || return 1
+    grep -q '/desc$' <<<"$entries" || return 0
+    tar -xOf "$db" --wildcards '*/desc'
+  fi
+}
+
+extract_pkginfo() {
+  if command -v bsdtar >/dev/null 2>&1; then
+    bsdtar -xOf "$1" .PKGINFO
+  else
+    tar -xOf "$1" .PKGINFO
+  fi
+}
+
+db_names_for_bases() {
+  local db=$1 bases_file=$2
+  [ -s "$bases_file" ] || return 0
+  db_descs "$db" | awk '
+    FILENAME == ARGV[1] { want[$1] = 1; next }
+    function flush() {
+      if (name != "") {
+        if (base == "") base = name
+        if (base in want) print name
+      }
+      name = ""; base = ""; key = ""
+    }
+    /^%FILENAME%$/ { flush(); key = ""; next }
+    /^%NAME%$/ { if (name != "") flush(); key = "NAME"; next }
+    /^%BASE%$/ { if (base != "") flush(); key = "BASE"; next }
+    /^%.*%$/ || NF == 0 { key = ""; next }
+    {
+      if (key == "NAME" && name == "") name = $0
+      else if (key == "BASE" && base == "") base = $0
+      key = ""
+    }
+    END { flush() }
+  ' "$bases_file" -
+}
 
 gh release view "$T" >/dev/null 2>&1 ||
   gh release create "$T" --title "pacman repo" --notes "Package assets; see README. Use as pacman Server URL."
 
 mkdir -p repo && cd repo
-jq -r '.[]' <<<"$CHANGED" > changed.txt
-# an asset that exists MUST download; only a missing asset means "start empty"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
 assets=$(gh release view "$T" --json assets -q '.assets[].name')   # fails -> abort
 fetch() {   # 0 = downloaded, 1 = asset absent, download error = abort
-  grep -qx "$1" <<<"$assets" || return 1
+  grep -qxF -- "$1" <<<"$assets" || return 1
   gh release download "$T" -p "$1" || { echo "download of $1 failed" >&2; exit 1; }
 }
-fetch state.txt || touch state.txt
-declare -A prev=(); while read -r b _ s _; do [[ $b == \#* ]] || prev[$b]=$s; done < state.txt
-: > ../failures.txt   # "<pkgbase> <version> new|known"; the workflow turns red only for "new"
-awk 'FILENAME == ARGV[1] { c[$1] = 1; next } !($1 in c)' changed.txt state.txt > state.new
 
-if fetch "$R.db" && fetch "$R.files"; then
-  mv "$R.db" "$R.db.tar.zst"; mv "$R.files" "$R.files.tar.zst"
-  old=$(tar -xOf "$R.db.tar.zst" --wildcards '*/desc' | awk 'FILENAME == ARGV[1] { c[$1] = 1; next }
-    /^%NAME%/ { getline name } /^%BASE%/ { getline b; if (b in c) print name }' changed.txt -)
-  # shellcheck disable=SC2086  # intentional word splitting: one arg per package
-  [ -z "$old" ] || repo-remove "$R.db.tar.zst" $old
+if fetch state.txt; then
+  if fetch state.txt.sig; then
+    verify_sig state.txt.sig state.txt || { echo "ERROR: state.txt signature invalid" >&2; exit 1; }
+  fi
+else
+  : > state.txt
+fi
+
+declare -A prev_ok=() prev_outdated=() prev_fail=() prev_fdate=() had_fail=() grace=()
+while IFS= read -r line || [ -n "$line" ]; do
+  [ -n "$line" ] || continue
+  if [[ $line =~ ^#\ grace\ ([^[:space:]]+)\ ([0-9]+)$ ]]; then
+    grace[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+    continue
+  fi
+  [[ $line == \#* ]] && continue
+  read -r b v s d _ <<<"$line"
+  [ -n "${b:-}" ] && [ -n "${v:-}" ] && [ -n "${s:-}" ] || continue
+  if [ "$s" = ok ]; then
+    prev_ok[$b]=$v
+    if [[ ${d:-} =~ ^[0-9]+$ ]]; then
+      prev_outdated[$b]=$d
+    fi
+  elif [ "$s" = failed ]; then
+    prev_fail[$b]=$v
+    prev_fdate[$b]=${d:-}
+    had_fail[$b]=1
+  fi
+done < state.txt
+
+# Repo-wipe guard: .db and .files must agree, and never start empty if state.txt lists ok builds.
+have_db=0; have_files=0
+if fetch "$R.db"; then have_db=1; fi
+if fetch "$R.files"; then have_files=1; fi
+if (( have_db != have_files )); then
+  echo "ERROR: inconsistent release assets ($R.db=$have_db, $R.files=$have_files); refusing to wipe repo" >&2
+  exit 1
+fi
+if (( have_db == 0 && ${#prev_ok[@]} > 0 )); then
+  echo "ERROR: state.txt lists ${#prev_ok[@]} ok builds but $R.db is missing; refusing to wipe repo" >&2
+  exit 1
+fi
+if (( have_db == 1 )); then
+  fetch "$R.db.sig" || { echo "ERROR: missing $R.db.sig" >&2; exit 1; }
+  fetch "$R.files.sig" || { echo "ERROR: missing $R.files.sig" >&2; exit 1; }
+  verify_sig "$R.db.sig" "$R.db" || { echo "ERROR: invalid $R.db.sig" >&2; exit 1; }
+  verify_sig "$R.files.sig" "$R.files" || { echo "ERROR: invalid $R.files.sig" >&2; exit 1; }
+  mv -- "$R.db" "$R.db.tar.zst"
+  mv -- "$R.files" "$R.files.tar.zst"
+fi
+
+: > ../failures.txt   # "<pkgbase> <version> new|known"; workflow turns red only for "new"
+db_changed=0
+
+jq -r '.[]' <<<"$STALE" > "$tmp/stale.txt"
+jq -r '.[]' <<<"$DROP" > "$tmp/drop.txt"
+
+while IFS= read -r b || [ -n "$b" ]; do
+  [ -n "$b" ] || continue
+  unset "prev_ok[$b]" "prev_outdated[$b]"
+done < "$tmp/stale.txt"
+
+while IFS= read -r b || [ -n "$b" ]; do
+  [ -n "$b" ] || continue
+  unset "prev_ok[$b]" "prev_outdated[$b]" "prev_fail[$b]" "prev_fdate[$b]"
+done < "$tmp/drop.txt"
+
+if (( have_db == 1 )) && [ -s "$tmp/stale.txt" ]; then
+  db_names_for_bases "$R.db.tar.zst" "$tmp/stale.txt" > "$tmp/old_pkgs.txt"
+  mapfile -t old_pkgs < "$tmp/old_pkgs.txt"
+  if (( ${#old_pkgs[@]} )); then
+    for pn in "${old_pkgs[@]}"; do
+      [[ $pn =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgname '$pn'" >&2; exit 1; }
+    done
+    repo-remove -- "$R.db.tar.zst" "${old_pkgs[@]}"
+    db_changed=1
+  fi
+fi
+
+if [ "${OUTDATED+set}" = set ]; then
+  jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<<"$OUTDATED" > "$tmp/outdated.tsv"
+  declare -A outdated_map=()
+  while IFS=$'\t' read -r b ts; do
+    [ -n "$b" ] || continue
+    outdated_map[$b]=$ts
+  done < "$tmp/outdated.tsv"
+  for b in "${!prev_ok[@]}"; do
+    if [ -n "${outdated_map[$b]:-}" ]; then
+      prev_outdated[$b]=${outdated_map[$b]}
+    else
+      unset "prev_outdated[$b]"
+    fi
+  done
 fi
 
 new=()
+replaced_bases=()
 if [ -z "${PRUNE:-}" ]; then
-  # map pkgbase -> files via .PKGINFO (download-artifact flattens the dir when only one artifact exists)
-  declare -A byb=()
-  while IFS= read -r -d '' f; do
-    pb=$(bsdtar -xOf "$f" .PKGINFO | sed -n 's/^pkgbase = //p')
-    byb[$pb]+="$f"$'\n'
-  done < <(find ../pkgs -name '*.pkg.tar.zst' -print0 2>/dev/null)
-  while read -r b v; do
-    mapfile -t files < <(printf '%s' "${byb[$b]:-}")
-    if (( ${#files[@]} )); then
-      for f in "${files[@]}"; do
-        n=$(basename "$f"); n=${n//:/.}   # GitHub asset names cannot contain ':'
-        cp "$f" "$n"; sign "$n"; new+=("$n")
-      done
-      echo "$b $v ok" >> state.new
-    else
-      echo "$b $v failed $(date -u +%F)" >> state.new   # date: plan retries once per UTC day
-      [ "${prev[$b]:-}" = failed ] && echo "$b $v known" >> ../failures.txt || echo "$b $v new" >> ../failures.txt
+  jq -r '.[] | "\(.base)\t\(.ver)"' <<<"$NEED" > "$tmp/need.tsv"
+  while IFS=$'\t' read -r b v; do
+    [ -n "$b" ] || continue
+    exp_ver=$(v3_version "$v") || { echo "ERROR: cannot compute v3_version for $b $v" >&2; exit 1; }
+    exp_rel=${exp_ver##*-}
+    art_dir="../pkgs/pkg-$b"
+    files=()
+    if [ -d "$art_dir" ]; then
+      while IFS= read -r -d '' f; do
+        files+=("$f")
+      done < <(find "$art_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -print0 | sort -z)
     fi
-  done < <(jq -r '.[] | "\(.base) \(.ver)"' <<<"$NEED")
-  (( ${#new[@]} )) && repo-add "$R.db.tar.zst" "${new[@]}"
+    if (( ${#files[@]} )); then
+      base_matched=0
+      for f in "${files[@]}"; do
+        raw_n=$(basename -- "$f")
+        if [[ ! $raw_n =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+:-]*\.pkg\.tar\.zst$ ]]; then
+          echo "ERROR: unsafe package filename '$raw_n' for $b" >&2; exit 1
+        fi
+        pkginfo=$(extract_pkginfo "$f")
+        pb=$(awk -F' = ' '$1=="pkgbase"{print $2; exit}' <<<"$pkginfo")
+        pn=$(awk -F' = ' '$1=="pkgname"{print $2; exit}' <<<"$pkginfo")
+        pv=$(awk -F' = ' '$1=="pkgver"{print $2; exit}' <<<"$pkginfo")
+        if [ -z "$pb" ] || [ "$pb" != "$b" ]; then
+          echo "ERROR: artifact '$raw_n' in pkg-$b has pkgbase='$pb' (expected '$b')" >&2; exit 1
+        fi
+        if [[ ! $pn =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]]; then
+          echo "ERROR: unsafe pkgname '$pn' in '$raw_n'" >&2; exit 1
+        fi
+        if [ "$pn" = "$b" ] && [ "$pv" != "$exp_ver" ]; then
+          echo "ERROR: artifact '$raw_n' has pkgver='$pv' (expected '$exp_ver')" >&2; exit 1
+        fi
+        if [ "$pv" = "$exp_ver" ]; then
+          base_matched=1
+        elif [ "${pv##*-}" != "$exp_rel" ]; then
+          echo "ERROR: split artifact '$raw_n' has pkgver='$pv' (expected pkgrel '$exp_rel')" >&2; exit 1
+        fi
+        n=${raw_n//:/.}
+        cp -- "$f" "$n"
+        sign "$n"
+        new+=("$n")
+      done
+      if (( base_matched == 0 )); then
+        echo "ERROR: no artifact in pkg-$b matched expected pkgver '$exp_ver'" >&2; exit 1
+      fi
+      replaced_bases+=("$b")
+      prev_ok[$b]=$v
+      unset "prev_outdated[$b]" "prev_fail[$b]" "prev_fdate[$b]"
+    else
+      prev_fail[$b]=$v
+      prev_fdate[$b]=$TODAY
+      if [ -n "${had_fail[$b]:-}" ]; then
+        echo "$b $v known" >> ../failures.txt
+      else
+        echo "$b $v new" >> ../failures.txt
+      fi
+    fi
+  done < "$tmp/need.tsv"
+
+  if (( ${#replaced_bases[@]} )) && (( have_db == 1 )); then
+    printf '%s\n' "${replaced_bases[@]}" > "$tmp/replaced.txt"
+    db_names_for_bases "$R.db.tar.zst" "$tmp/replaced.txt" > "$tmp/repl_pkgs.txt"
+    mapfile -t repl_pkgs < "$tmp/repl_pkgs.txt"
+    if (( ${#repl_pkgs[@]} )); then
+      for pn in "${repl_pkgs[@]}"; do
+        [[ $pn =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgname '$pn'" >&2; exit 1; }
+      done
+      repo-remove -- "$R.db.tar.zst" "${repl_pkgs[@]}"
+      db_changed=1
+    fi
+  fi
+  if (( ${#new[@]} )); then
+    repo-add -- "$R.db.tar.zst" "${new[@]}"
+    db_changed=1
+  fi
 fi
-{ echo "# pkgbase arch-version-built-from ok|failed"; { grep -v "^#" state.new || true; } | sort -u; } > state.txt
 
-sigs=(); for n in "${new[@]}"; do sigs+=("$n.sig"); done
-(( ${#new[@]} )) && gh release upload "$T" --clobber "${new[@]}" "${sigs[@]}"
-gh release upload "$T" --clobber state.txt
-[ -f "$R.db.tar.zst" ] || { echo "no repo db yet"; exit 0; }
-rm -f "$R.db" "$R.files"
-cp "$R.db.tar.zst" "$R.db"; cp "$R.files.tar.zst" "$R.files"
-sign "$R.db"; sign "$R.files"
-gh release upload "$T" --clobber "$R.db.sig" "$R.files.sig" "$R.files"
-gh release upload "$T" --clobber "$R.db"   # db last
+# Compute referenced assets and apply GRACE_SECONDS retention to unreferenced assets.
+declare -A ref=()
+for meta in "$R.db" "$R.db.sig" "$R.files" "$R.files.sig" state.txt state.txt.sig; do
+  ref[$meta]=1
+done
+if [ -f "$R.db.tar.zst" ]; then
+  db_descs "$R.db.tar.zst" > "$tmp/current_descs.txt"
+  while IFS= read -r fn; do
+    [ -n "$fn" ] || continue
+    ref[$fn]=1
+    ref["$fn.sig"]=1
+  done < <(awk '
+    /^%FILENAME%$/ { key = 1; next }
+    /^%.*%$/ || NF == 0 { key = 0; next }
+    key { print $0; key = 0 }
+  ' "$tmp/current_descs.txt")
+fi
 
-# delete assets no longer referenced by the db
-keep=$( { printf '%s\n' "$R.db" "$R.db.sig" "$R.files" "$R.files.sig" state.txt
-          tar -xOf "$R.db" --wildcards '*/desc' | awk '/^%FILENAME%/{getline f; print f; print f ".sig"}'; } | sort -u)
-gh release view "$T" --json assets -q '.assets[].name' | sort | comm -23 - <(echo "$keep") |
-  while read -r a; do gh release delete-asset "$T" "$a" -y; done
+declare -A all_assets=()
+while IFS= read -r a; do
+  [ -n "$a" ] || continue
+  all_assets[$a]=1
+done <<<"$assets"
+if (( ${#new[@]} )); then
+  for n in "${new[@]}"; do
+    all_assets[$n]=1
+    all_assets["$n.sig"]=1
+  done
+fi
+
+to_delete=()
+grace_lines=()
+for a in "${!all_assets[@]}"; do
+  if [ -n "${ref[$a]:-}" ]; then
+    continue
+  fi
+  deadline=${grace[$a]:-}
+  if [ -z "$deadline" ]; then
+    if (( GRACE_SECONDS == 0 )); then
+      to_delete+=("$a")
+    else
+      grace_lines+=("# grace $a $(( NOW + GRACE_SECONDS ))")
+    fi
+  elif (( NOW >= deadline )); then
+    to_delete+=("$a")
+  else
+    grace_lines+=("# grace $a $deadline")
+  fi
+done
+
+{
+  echo "# generated $NOW"
+  echo "# pkgbase arch-version ok [outdated_since] | failed YYYY-MM-DD"
+  if (( ${#grace_lines[@]} )); then
+    printf '%s\n' "${grace_lines[@]}" | sort
+  fi
+  {
+    for b in "${!prev_ok[@]}"; do
+      if [ -n "${prev_outdated[$b]:-}" ]; then
+        printf '%s %s ok %s\n' "$b" "${prev_ok[$b]}" "${prev_outdated[$b]}"
+      else
+        printf '%s %s ok\n' "$b" "${prev_ok[$b]}"
+      fi
+    done
+    for b in "${!prev_fail[@]}"; do
+      printf '%s %s failed %s\n' "$b" "${prev_fail[$b]}" "${prev_fdate[$b]}"
+    done
+  } | sort
+} > state.txt
+sign state.txt
+
+sigs=()
+if (( ${#new[@]} )); then
+  for n in "${new[@]}"; do sigs+=("$n.sig"); done
+  gh release upload "$T" --clobber "${new[@]}" "${sigs[@]}"
+fi
+gh release upload "$T" --clobber state.txt state.txt.sig
+
+if (( db_changed == 1 )) && [ -f "$R.db.tar.zst" ]; then
+  rm -f "$R.db" "$R.db.sig" "$R.files" "$R.files.sig"
+  cp -- "$R.db.tar.zst" "$R.db"
+  cp -- "$R.files.tar.zst" "$R.files"
+  sign "$R.db"
+  sign "$R.files"
+  gh release upload "$T" --clobber "$R.files" "$R.files.sig"
+  gh release upload "$T" --clobber "$R.db" "$R.db.sig"   # db last
+fi
+
+if (( ${#to_delete[@]} )); then
+  printf '%s\n' "${to_delete[@]}" | sort | while IFS= read -r a; do
+    gh release delete-asset "$T" "$a" -y
+  done
+fi
