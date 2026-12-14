@@ -51,8 +51,8 @@ MAX_UNPACKED = 128 << 20       # decompressed db contents (well under MemoryMax=
 MAX_LAG = 7 * 86400            # 7-day maximum lag behind official Arch
 MAX_FUTURE_SKEW = 300          # 5-minute clock skew tolerance on signed timestamps
 SERVED_TTL = 24 * 3600         # keep redirect allow-list entries for 24 h
-MEMBER_RE = re.compile(r"([A-Za-z0-9@_+][A-Za-z0-9@._+:-]*)(?:/(desc|files))?/?")   # dir = name-[epoch:]ver-rel
-FILE_RE = re.compile(r"/([A-Za-z0-9@_+][A-Za-z0-9@._+-]*\.pkg\.tar\.(?:zst|xz|gz)(?:\.sig)?)")
+MEMBER_RE = re.compile(r"([A-Za-z0-9@_+][A-Za-z0-9@._+~:-]*)(?:/(desc|files))?/?")   # dir = name-[epoch:]ver-rel
+FILE_RE = re.compile(r"/([A-Za-z0-9@_+][A-Za-z0-9@._+~-]*\.pkg\.tar\.(?:zst|xz|gz)(?:\.sig)?)")
 
 
 def _cache_dir():

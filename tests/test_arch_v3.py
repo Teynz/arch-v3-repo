@@ -839,6 +839,36 @@ class TestLocalRoutingAndBoundaries(_LocalFilterBase):
             self.assertEqual(st, 302)
             self.assertEqual(hdrs["location"], self.mod.GH + "good-1.0-1.0-x86_64.pkg.tar.zst")
 
+    def test_tilde_version_db_member_and_file_redirect(self):
+        t0 = 1_700_000_000
+        fname = "tilde-1.0~rc1-1.0-x86_64.pkg.tar.zst"
+        self.set_cachy_dbs()
+        self.set_arch_dbs(
+            core_entries=[{"name": "tilde", "ver": "1.0~rc1-1"}],
+            extra_entries=[{"name": "placeholder", "ver": "1.0-1"}],
+        )
+        v3 = [{"name": "tilde", "ver": "1.0~rc1-1.0", "filename": fname}]
+        self.set_remote_signed("arch-v3.db", make_db_tar(v3))
+        self.set_remote_signed("arch-v3.files", make_db_tar(v3, include_files=True))
+
+        with mock.patch.object(self.mod.time, "time", return_value=t0):
+            st, _, body = send_http_request(self.mod, "GET", "/arch-v3.db")
+            self.assertEqual(st, 200)
+            self.assertEqual(db_pkg_names(body), ["tilde"])
+
+            st, _, fbody = send_http_request(self.mod, "GET", "/arch-v3.files")
+            self.assertEqual(st, 200)
+            self.assertEqual(db_pkg_names(fbody), ["tilde"])
+
+            for req_name in (fname, f"{fname}.sig"):
+                st, hdrs, rbody = send_http_request(self.mod, "GET", f"/{req_name}")
+                self.assertEqual(st, 302)
+                self.assertEqual(hdrs["location"], self.mod.GH + req_name)
+                self.assertEqual(rbody, b"")
+
+            self.assertIsNone(self.mod.MEMBER_RE.fullmatch("~bad-1.0-1/desc"))
+            self.assertIsNone(self.mod.FILE_RE.fullmatch("/~bad-1.0-1.0-x86_64.pkg.tar.zst"))
+
 
 class TestLocalFailSafeCorruptMissing(_LocalFilterBase):
     def _setup_valid_base(self):
@@ -1325,8 +1355,13 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             "NOW": "2000",
             "TODAY": "2026-12-13",
         })
-        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ERROR:", res.stderr)
         self.assertFalse((self.rel_dir / "systemd-1.0-1.0-x86_64.pkg.tar.zst").exists())
+        self.assertFalse((self.rel_dir / "systemd-1.0-1.0-x86_64.pkg.tar.zst.sig").exists())
+        self.assertFalse((self.rel_dir / "arch-v3.db").exists())
+        self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "foo 1.0-1 new\n")
+        self.assertIn("foo 1.0-1 failed 2026-12-13\n", (self.rel_dir / "state.txt").read_text(encoding="utf-8"))
 
         # 2. Forged pkgbase=foo with spoofed pkgname=systemd alongside valid foo
         (spoof_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("foo", "foo", "1.0-1.0"))
@@ -1337,9 +1372,13 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             "NOW": "2000",
             "TODAY": "2026-12-13",
         })
-        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ERROR:", res.stderr)
         self.assertFalse((self.rel_dir / "systemd-1.0-1.0-x86_64.pkg.tar.zst").exists())
         self.assertFalse((self.rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst").exists())
+        self.assertFalse((self.rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst.sig").exists())
+        self.assertFalse((self.rel_dir / "arch-v3.db").exists())
+        self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "foo 1.0-1 new\n")
 
         # 3. Missing subpackage in split build rejected
         (spoof_dir / "systemd-1.0-1.0-x86_64.pkg.tar.zst").unlink()
@@ -1349,7 +1388,11 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             "NOW": "2000",
             "TODAY": "2026-12-13",
         })
-        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ERROR:", res.stderr)
+        self.assertFalse((self.rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst").exists())
+        self.assertFalse((self.rel_dir / "arch-v3.db").exists())
+        self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "foo 1.0-1 new\n")
 
         # 4. Missing NEED_PKGS fails closed
         res = self._run_publish({
@@ -1447,14 +1490,22 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             ("malformed_trailing_equals", make_raw_pkg_tar([
                 (".PKGINFO", b"pkgname = foo = bar\npkgbase = foo\npkgver = 1.0-1.0\n"),
             ])),
+            ("nul_byte_spoof", make_raw_pkg_tar([
+                (".PKGINFO", b"pkgname = foo\npkgbase = foo\npkgver = 1.0-1.0\n\x00pkgname = glibc\n"),
+            ])),
         ]
         for label, payload in bad_cases:
             pkg_path.write_bytes(payload)
             res = self._run_publish(env)
-            self.assertNotEqual(res.returncode, 0, f"expected rejection for {label}")
+            self.assertEqual(res.returncode, 0, f"{label}: {res.stderr}")
+            self.assertIn("ERROR:", res.stderr, label)
             self.assertFalse((self.rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst").exists(), label)
             self.assertFalse((self.rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst.sig").exists(), label)
             self.assertFalse((self.rel_dir / "arch-v3.db").exists(), label)
+            self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "foo 1.0-1 new\n", label)
+            state = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+            self.assertIn("foo 1.0-1 failed 2026-12-13\n", state, label)
+            self.assertNotIn("foo 1.0-1 ok", state, label)
 
         # Positive control: valid single .PKGINFO with comments and '=' inside other fields succeeds
         pkg_path.write_bytes(make_raw_pkg_tar([(
@@ -1465,6 +1516,7 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         res = self._run_publish(env)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["foo"])
+        self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "")
 
     def test_cross_package_filename_clobber_rejected_and_epoch_any_allowed(self):
         entries = [
@@ -1487,9 +1539,11 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             "NOW": "2000",
             "TODAY": "2026-12-13",
         })
-        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ERROR:", res.stderr)
         self.assertEqual((self.rel_dir / "systemd-257-1.0-x86_64.pkg.tar.zst").read_bytes(), orig_systemd)
         self.assertEqual((self.rel_dir / "systemd-257-1.0-x86_64.pkg.tar.zst.sig").read_bytes(), orig_systemd_sig)
+        self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "foo 1.0-1 new\n")
 
         # 2. Disallowed arch suffix rejected
         (foo_dir / "systemd-257-1.0-x86_64.pkg.tar.zst").unlink()
@@ -1500,21 +1554,26 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             "NOW": "2000",
             "TODAY": "2026-12-13",
         })
-        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ERROR:", res.stderr)
         self.assertFalse((self.rel_dir / "foo-1.0-1.0-i686.pkg.tar.zst").exists())
+        self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "foo 1.0-1 new\n")
 
         # 3. Literal prefix check (regex metacharacters such as '+' in pkgname are matched literally)
         shutil.rmtree(self.work_dir / "pkgs")
         plus_dir = self.work_dir / "pkgs" / "pkg-foo+1"
         plus_dir.mkdir(parents=True)
-        (plus_dir / "fooX1-1.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("foo+1", "foo+1", "1.0-1.0"))
+        (plus_dir / "fooo1-1.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("foo+1", "foo+1", "1.0-1.0"))
         res = self._run_publish({
             "NEED": '[{"base":"foo+1","ver":"1.0-1","tag":"1.0-1"}]',
             "NEED_PKGS": '{"foo+1":{"foo+1":"1.0-1"}}',
             "NOW": "2000",
             "TODAY": "2026-12-13",
         })
-        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ERROR:", res.stderr)
+        self.assertFalse((self.rel_dir / "fooo1-1.0-1.0-x86_64.pkg.tar.zst").exists())
+        self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "foo+1 1.0-1 new\n")
 
         # 4. Legit split package with epoch ':' (both normalized '.' and raw ':') and 'any' arch succeeds
         shutil.rmtree(self.work_dir / "pkgs")
@@ -1533,6 +1592,116 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         self.assertTrue((self.rel_dir / "ep-bin-1.2.0-1.0-x86_64.pkg.tar.zst").is_file())
         self.assertEqual((self.rel_dir / "systemd-257-1.0-x86_64.pkg.tar.zst").read_bytes(), orig_systemd)
         self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["ep-bin", "ep-docs", "systemd"])
+
+    def test_tilde_version_publish_and_grace_lifecycle(self):
+        self._put_signed_asset("state.txt", b"# generated 1000\n")
+        pkg_dir = self.work_dir / "pkgs" / "pkg-tilde"
+        pkg_dir.mkdir(parents=True)
+        fname = "tilde-1.0~rc1-1.0-x86_64.pkg.tar.zst"
+        (pkg_dir / fname).write_bytes(make_pkg_tar("tilde", "tilde", "1.0~rc1-1.0"))
+
+        res = self._run_publish({
+            "NEED": '[{"base":"tilde","ver":"1.0~rc1-1","tag":"1.0~rc1-1"}]',
+            "NEED_PKGS": '{"tilde":{"tilde":"1.0~rc1-1"}}',
+            "NOW": "2000",
+            "TODAY": "2026-12-13",
+            "GRACE_SECONDS": "86400",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((self.rel_dir / fname).is_file())
+        self.assertTrue((self.rel_dir / f"{fname}.sig").is_file())
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["tilde"])
+        self.assertIn("tilde 1.0~rc1-1 ok\n", (self.rel_dir / "state.txt").read_text(encoding="utf-8"))
+
+        res = self._run_publish({
+            "PRUNE": "1",
+            "STALE": '["tilde"]',
+            "DROP": '["tilde"]',
+            "OUTDATED": "{}",
+            "NOW": "3000",
+            "TODAY": "2026-12-13",
+            "GRACE_SECONDS": "86400",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        state1 = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn(f"# grace {fname} 89400\n", state1)
+        self.assertIn(f"# grace {fname}.sig 89400\n", state1)
+        self.assertTrue((self.rel_dir / fname).is_file())
+
+        res = self._run_publish({
+            "PRUNE": "1",
+            "STALE": "[]",
+            "DROP": "[]",
+            "OUTDATED": "{}",
+            "NOW": "89400",
+            "TODAY": "2026-12-14",
+            "GRACE_SECONDS": "86400",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse((self.rel_dir / fname).exists())
+        self.assertFalse((self.rel_dir / f"{fname}.sig").exists())
+        self.assertNotIn("# grace tilde", (self.rel_dir / "state.txt").read_text(encoding="utf-8"))
+
+    def test_rejected_artifact_marks_failed_and_continues_clean_builds(self):
+        orig_bad = make_pkg_tar("badpkg", "badpkg", "1.0-1.0")
+        entries = [
+            {"name": "badpkg", "base": "badpkg", "ver": "1.0-1.0", "filename": "badpkg-1.0-1.0-x86_64.pkg.tar.zst"},
+        ]
+        self._put_signed_asset("arch-v3.db", make_db_tar(entries))
+        self._put_signed_asset("arch-v3.files", make_db_tar(entries, include_files=True))
+        self._put_signed_asset("badpkg-1.0-1.0-x86_64.pkg.tar.zst", orig_bad)
+        self._put_signed_asset(
+            "state.txt",
+            b"# generated 1000\nbadpkg 1.0-1 ok 1000\nbadpkg 2.0-1 failed 2026-12-12\n",
+        )
+
+        # pkg-badpkg has a valid first file followed by an unexpected second file: whole pkgbase rejected
+        bad_dir = self.work_dir / "pkgs" / "pkg-badpkg"
+        bad_dir.mkdir(parents=True)
+        (bad_dir / "badpkg-2.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("badpkg", "badpkg", "2.0-1.0"))
+        (bad_dir / "evil-2.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("evil", "badpkg", "2.0-1.0"))
+
+        # pkg-goodpkg is clean and must still publish in the same run
+        good_dir = self.work_dir / "pkgs" / "pkg-goodpkg"
+        good_dir.mkdir(parents=True)
+        (good_dir / "goodpkg-1.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("goodpkg", "goodpkg", "1.0-1.0"))
+
+        self.gh_log.write_text("", encoding="utf-8")
+        res = self._run_publish({
+            "NEED": '[{"base":"badpkg","ver":"2.0-1","tag":"2.0-1"},{"base":"goodpkg","ver":"1.0-1","tag":"1.0-1"}]',
+            "NEED_PKGS": '{"badpkg":{"badpkg":"2.0-1"},"goodpkg":{"goodpkg":"1.0-1"}}',
+            "OUTDATED": '{"badpkg":1000}',
+            "NOW": "2000",
+            "TODAY": "2026-12-13",
+            "GRACE_SECONDS": "86400",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ERROR:", res.stderr)
+        evs = [json.loads(ln) for ln in self.gh_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(
+            evs,
+            [
+                {"op": "upload", "files": ["goodpkg-1.0-1.0-x86_64.pkg.tar.zst", "goodpkg-1.0-1.0-x86_64.pkg.tar.zst.sig"]},
+                {"op": "upload", "files": ["arch-v3.files", "arch-v3.files.sig"]},
+                {"op": "upload", "files": ["arch-v3.db", "arch-v3.db.sig"]},
+                {"op": "upload", "files": ["state.txt", "state.txt.sig"]},
+            ],
+        )
+        for rejected in (
+            "badpkg-2.0-1.0-x86_64.pkg.tar.zst",
+            "badpkg-2.0-1.0-x86_64.pkg.tar.zst.sig",
+            "evil-2.0-1.0-x86_64.pkg.tar.zst",
+            "evil-2.0-1.0-x86_64.pkg.tar.zst.sig",
+        ):
+            self.assertFalse((self.rel_dir / rejected).exists(), rejected)
+        self.assertEqual((self.rel_dir / "badpkg-1.0-1.0-x86_64.pkg.tar.zst").read_bytes(), orig_bad)
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["badpkg", "goodpkg"])
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.files").read_bytes()), ["badpkg", "goodpkg"])
+        state = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn("badpkg 1.0-1 ok 1000\n", state)
+        self.assertIn("badpkg 2.0-1 failed 2026-12-13\n", state)
+        self.assertIn("goodpkg 1.0-1 ok\n", state)
+        self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "badpkg 2.0-1 new\n")
 
 
 class TestLocalConcurrencyAndUnitConfig(unittest.TestCase):

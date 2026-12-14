@@ -126,7 +126,7 @@ fi
 declare -A prev_ok=() prev_outdated=() prev_fail=() prev_fdate=() had_fail=() grace=()
 while IFS= read -r line || [ -n "$line" ]; do
   [ -n "$line" ] || continue
-  if [[ $line =~ ^#\ grace\ ([A-Za-z0-9@_+][A-Za-z0-9@._+:-]*)\ ([0-9]+)$ ]]; then
+  if [[ $line =~ ^#\ grace\ ([A-Za-z0-9@_+][A-Za-z0-9@._+~:-]*)\ ([0-9]+)$ ]]; then
     grace[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
     continue
   fi
@@ -257,15 +257,20 @@ if [ -z "${PRUNE:-}" ]; then
       done < <(find "$art_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -print0 | sort -z)
     fi
     if (( ${#files[@]} )); then
-      declare -A seen_pn=()
+      declare -A seen_pn=() base_seen_dest=()
+      base_srcs=()
+      base_dests=()
+      base_ok=1
       for f in "${files[@]}"; do
         raw_n=$(basename -- "$f")
-        if [[ ! $raw_n =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+:-]*\.pkg\.tar\.zst$ ]]; then
-          echo "ERROR: unsafe package filename '$raw_n' for $b" >&2; exit 1
+        if [[ ! $raw_n =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+~:-]*\.pkg\.tar\.zst$ ]]; then
+          echo "ERROR: unsafe package filename '$raw_n' for $b" >&2
+          base_ok=0; break
         fi
-        list_pkg_members "$f" > "$tmp/pkg_members" || {
-          echo "ERROR: cannot list archive members of '$raw_n' for $b" >&2; exit 1
-        }
+        if ! list_pkg_members "$f" > "$tmp/pkg_members"; then
+          echo "ERROR: cannot list archive members of '$raw_n' for $b" >&2
+          base_ok=0; break
+        fi
         if ! LC_ALL=C awk '
           {
             if ($0 == ".PKGINFO") exact++
@@ -276,12 +281,20 @@ if [ -z "${PRUNE:-}" ]; then
           }
           END { exit !(exact == 1 && norm == 1) }
         ' "$tmp/pkg_members"; then
-          echo "ERROR: artifact '$raw_n' in pkg-$b must contain exactly one .PKGINFO member" >&2; exit 1
+          echo "ERROR: artifact '$raw_n' in pkg-$b must contain exactly one .PKGINFO member" >&2
+          base_ok=0; break
         fi
-        extract_pkginfo "$f" > "$tmp/pkginfo" || {
-          echo "ERROR: cannot extract .PKGINFO from '$raw_n' for $b" >&2; exit 1
-        }
-        parsed_pkginfo=$(LC_ALL=C awk '
+        if ! extract_pkginfo "$f" > "$tmp/pkginfo"; then
+          echo "ERROR: cannot extract .PKGINFO from '$raw_n' for $b" >&2
+          base_ok=0; break
+        fi
+        if ! orig_bytes=$(wc -c < "$tmp/pkginfo") \
+          || ! nonul_bytes=$(LC_ALL=C tr -d '\0' < "$tmp/pkginfo" | wc -c) \
+          || (( orig_bytes != nonul_bytes )); then
+          echo "ERROR: NUL byte detected in .PKGINFO of '$raw_n' for $b" >&2
+          base_ok=0; break
+        fi
+        if ! parsed_pkginfo=$(LC_ALL=C awk '
           /^[[:space:]]*(pkgbase|pkgname|pkgver)[[:space:]]*=/ {
             if ($0 ~ /\r/) { bad = 1; next }
             if ($0 ~ /^pkgbase = /) {
@@ -303,52 +316,73 @@ if [ -z "${PRUNE:-}" ]; then
             if (v["pkgbase"] ~ /[[:space:]]/ || v["pkgname"] ~ /[[:space:]]/ || v["pkgver"] ~ /[[:space:]]/) exit 1
             printf "%s\t%s\t%s\n", v["pkgbase"], v["pkgname"], v["pkgver"]
           }
-        ' "$tmp/pkginfo") || {
-          echo "ERROR: invalid or spoofed .PKGINFO in '$raw_n' for $b" >&2; exit 1
-        }
+        ' "$tmp/pkginfo"); then
+          echo "ERROR: invalid or spoofed .PKGINFO in '$raw_n' for $b" >&2
+          base_ok=0; break
+        fi
         IFS=$'\t' read -r pb pn pv <<<"$parsed_pkginfo"
         if [ -z "$pb" ] || [ "$pb" != "$b" ]; then
-          echo "ERROR: artifact '$raw_n' in pkg-$b has pkgbase='$pb' (expected '$b')" >&2; exit 1
+          echo "ERROR: artifact '$raw_n' in pkg-$b has pkgbase='$pb' (expected '$b')" >&2
+          base_ok=0; break
         fi
         if [[ ! $pn =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$ ]]; then
-          echo "ERROR: unsafe pkgname '$pn' in '$raw_n'" >&2; exit 1
+          echo "ERROR: unsafe pkgname '$pn' in '$raw_n'" >&2
+          base_ok=0; break
         fi
         exp_arch_v=${exp_sub_ver["$b/$pn"]:-}
         if [ -z "$exp_arch_v" ]; then
-          echo "ERROR: unexpected pkgname '$pn' in pkg-$b (not in Arch pkgbase '$b')" >&2; exit 1
+          echo "ERROR: unexpected pkgname '$pn' in pkg-$b (not in Arch pkgbase '$b')" >&2
+          base_ok=0; break
         fi
         if [ -n "${seen_pn[$pn]:-}" ]; then
-          echo "ERROR: duplicate pkgname '$pn' in pkg-$b" >&2; exit 1
+          echo "ERROR: duplicate pkgname '$pn' in pkg-$b" >&2
+          base_ok=0; break
         fi
         seen_pn[$pn]=1
-        exp_sub_v3=$(v3_version "$exp_arch_v") || { echo "ERROR: cannot compute v3_version for $pn $exp_arch_v" >&2; exit 1; }
+        if ! exp_sub_v3=$(v3_version "$exp_arch_v"); then
+          echo "ERROR: cannot compute v3_version for $pn $exp_arch_v" >&2
+          base_ok=0; break
+        fi
         if [ "$pv" != "$exp_sub_v3" ]; then
-          echo "ERROR: artifact '$raw_n' ($pn) has pkgver='$pv' (expected '$exp_sub_v3')" >&2; exit 1
+          echo "ERROR: artifact '$raw_n' ($pn) has pkgver='$pv' (expected '$exp_sub_v3')" >&2
+          base_ok=0; break
         fi
         n=${raw_n//:/.}
         exp_prefix="${pn}-${pv//:/.}-"
         if [[ "$n" != "${exp_prefix}x86_64.pkg.tar.zst" && "$n" != "${exp_prefix}any.pkg.tar.zst" ]]; then
-          echo "ERROR: artifact filename '$raw_n' does not match verified '${exp_prefix}(x86_64|any).pkg.tar.zst'" >&2; exit 1
+          echo "ERROR: artifact filename '$raw_n' does not match verified '${exp_prefix}(x86_64|any).pkg.tar.zst'" >&2
+          base_ok=0; break
         fi
-        if [ -n "${seen_dest[$n]:-}" ]; then
-          echo "ERROR: duplicate destination filename '$n'" >&2; exit 1
+        if [ -n "${seen_dest[$n]:-}" ] || [ -n "${base_seen_dest[$n]:-}" ]; then
+          echo "ERROR: duplicate destination filename '$n'" >&2
+          base_ok=0; break
         fi
-        seen_dest[$n]=1
-        verified_srcs+=("$f")
-        verified_dests+=("$n")
+        base_seen_dest[$n]=1
+        base_srcs+=("$f")
+        base_dests+=("$n")
       done
-      if (( ${#seen_pn[@]} != ${exp_pkg_cnt[$b]} )); then
-        echo "ERROR: pkg-$b produced ${#seen_pn[@]} subpackages, expected ${exp_pkg_cnt[$b]}" >&2; exit 1
+      if (( base_ok == 1 )) && (( ${#seen_pn[@]} != ${exp_pkg_cnt[$b]} )); then
+        echo "ERROR: pkg-$b produced ${#seen_pn[@]} subpackages, expected ${exp_pkg_cnt[$b]}" >&2
+        base_ok=0
       fi
-      unset seen_pn
-      replaced_bases+=("$b")
-      succeeded_ver[$b]=$v
+      unset seen_pn base_seen_dest
+      if (( base_ok == 1 )); then
+        for (( i=0; i < ${#base_srcs[@]}; i++ )); do
+          seen_dest[${base_dests[$i]}]=1
+          verified_srcs+=("${base_srcs[$i]}")
+          verified_dests+=("${base_dests[$i]}")
+        done
+        replaced_bases+=("$b")
+        succeeded_ver[$b]=$v
+      else
+        failed_lines+=("$b"$'\t'"$v"$'\t'"1")
+      fi
     else
-      failed_lines+=("$b"$'\t'"$v")
+      failed_lines+=("$b"$'\t'"$v"$'\t'"0")
     fi
   done < "$tmp/need.tsv"
 
-  # Only copy and sign after every artifact passes verification.
+  # Only copy and sign verified artifacts from pkgbases that passed all checks.
   for (( i=0; i < ${#verified_srcs[@]}; i++ )); do
     cp -- "${verified_srcs[$i]}" "${verified_dests[$i]}"
     sign "${verified_dests[$i]}"
@@ -360,10 +394,10 @@ if [ -z "${PRUNE:-}" ]; then
   done
   if (( ${#failed_lines[@]} )); then
     for fl in "${failed_lines[@]}"; do
-      IFS=$'\t' read -r b v <<<"$fl"
+      IFS=$'\t' read -r b v force_new <<<"$fl"
       prev_fail[$b]=$v
       prev_fdate[$b]=$TODAY
-      if [ -n "${had_fail[$b]:-}" ]; then
+      if [ "$force_new" != 1 ] && [ -n "${had_fail[$b]:-}" ]; then
         echo "$b $v known" >> ../failures.txt
       else
         echo "$b $v new" >> ../failures.txt
