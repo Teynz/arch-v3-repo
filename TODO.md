@@ -59,10 +59,19 @@ Goal: no package built with the v3 flags may crash at runtime; test it BEFORE th
 
 ## Merge blockers for branch `neon/redirect-stale-todo` (2026-12-14, Neon re-review of `d2329ef` = BLOCKERS)
 Fix on the branch, then Neon re-review until `VERDICT: MERGE-OK`, then merge to `main`, push, build. Spec: claude_code `prompts/arch-v3-merge-finish-20261214.md`.
-- [ ] `~` in versions: `publish.sh:263`, `:129` (artifact name / grace regexes) and `local/arch-v3-local.py` `MEMBER_RE`/`FILE_RE` reject legitimate `~`; add to all four + test.
-- [ ] `publish.sh:284-308`: reject `.PKGINFO` containing NUL bytes (parser differential awk vs `repo-add`, unverified).
-- [ ] A rejected artifact must count as failed build (never sign/add/upload), not abort `publish.sh`.
-- [ ] Tests: replace weak `fooX1` subcase, add `~` coverage.
-- [ ] Minors: no cache write without `Last-Modified` (local py:82-105); zstd db needs Python >= 3.14 (tests use gz, add zstd fixture or fallback); `keep_set()` must check `set(names) == arch_base_names[base]`; `update-list.sh` process substitution hides failures (use temp files); `download-artifact continue-on-error: true` in `build.yml:108-113`.
-- [ ] Decide uncommitted `buildopts.conf` (test switches removed) in `/home/paul/arch-v3-wt-neon` (not part of the branch).
-- [ ] Investigate failed full rebuild run `49128585388` (`build lilv` fails in `build()`).
+- [x] `~` in versions: `publish.sh:263`, `:129` (artifact name / grace regexes) and `local/arch-v3-local.py` `MEMBER_RE`/`FILE_RE` reject legitimate `~`; add to all four + test.
+- [x] `publish.sh:284-308`: reject `.PKGINFO` containing NUL bytes (parser differential awk vs `repo-add`, unverified).
+- [x] A rejected artifact must count as failed build (never sign/add/upload), not abort `publish.sh`.
+- [x] Tests: replace weak `fooX1` subcase, add `~` coverage.
+- [x] Minors: no cache write without `Last-Modified` (local py:82-105); zstd db needs Python >= 3.14 (tests use gz, add zstd fixture or fallback); `keep_set()` must check `set(names) == arch_base_names[base]`; `update-list.sh` process substitution hides failures (use temp files); `download-artifact continue-on-error: true` in `build.yml:108-113`.
+- [x] Decide uncommitted `buildopts.conf` (test switches removed) in `/home/paul/arch-v3-wt-neon` (not part of the branch).
+- [x] Investigated run `49128585388`: `lilv` fails in `build()` before `check()` (doxygen 1.18.0-2 XML vs python-sphinxygen 1.0.12-2 `AssertionError` sphinxygen.py:712; same on plain Arch). Handled by the failure-timeout policy below.
+
+## Open (Paul decisions 2026-12-14)
+- [ ] **Failure timeout policy (Paul):** a pkgbase that fails to build for 3 days gets a timeout: removed from the mirror for 1 week (the local redirect script then serves it from Arch servers only). After the week it retries; if it fails 3 times again it is removed again for 3 weeks, repeating (3 weeks each time). State in `state.txt`, offline tests first (TDD). First user: `lilv`.
+- [ ] **Packages built before the check() gate** (`--nocheck`) stay served while `ok[$b] == $v` (plan.sh ~268). Decide: one-time rebuild/prune so only tested packages remain (goal: 100 % tested).
+- [ ] `nocheck` reason validation accepts any non-whitespace text (e.g. `#`); optionally require a minimum length (minor from review 2026-12-14).
+- [ ] More pipeline tests for TDD (Neon High): end-to-end plan -> build -> publish fixtures, workflow lint, state/timeout transitions, redirect script scenarios.
+- [ ] Later research (Paul): can `--yolo` for Hydrogen run in a lightweight container, or are there better ways (scoped permissions, allow rules)? Until then no `--yolo` for Hydrogen.
+- DECISION (UNCERTAIN, Claude 2026-12-14): `continue-on-error: true` on `download-artifact` in `build.yml:108-113` stays. Reason: when all builds fail there is no artifact and `publish.sh` must still record failures in `state.txt`. Downside: a transient artifact-API error is recorded as a build failure. Unverified whether `download-artifact` v8.0.2 exits 0 on 0 pattern matches; a later Opus/Neon may switch if verified.
+
