@@ -56,3 +56,13 @@ Goal: no package built with the v3 flags may crash at runtime; test it BEFORE th
   (pipewire, tinysparql, networkmanager, spice-gtk, colord, librist, pygobject, spice, mbedtls, nextcloud-client, qcoro, libjpeg-turbo);
   apply `enable-tests-buildopts.py` (strict regex, aborts if a flag is not found exactly once; keeps pipewire `-Dexamples`, qcoro `-DQCORO_BUILD_EXAMPLES`) together
   with the `--nocheck` removal in ONE change, then update the stale `--nocheck` comment in `buildopts.conf` (line ~36).
+
+## Merge blockers for branch `neon/redirect-stale-todo` (2026-12-14, Neon re-review of `d2329ef` = BLOCKERS)
+Fix on the branch, then Neon re-review until `VERDICT: MERGE-OK`, then merge to `main`, push, build. Spec: claude_code `prompts/arch-v3-merge-finish-20261214.md`.
+- [ ] `~` in versions: `publish.sh:263`, `:129` (artifact name / grace regexes) and `local/arch-v3-local.py` `MEMBER_RE`/`FILE_RE` reject legitimate `~`; add to all four + test.
+- [ ] `publish.sh:284-308`: reject `.PKGINFO` containing NUL bytes (parser differential awk vs `repo-add`, unverified).
+- [ ] A rejected artifact must count as failed build (never sign/add/upload), not abort `publish.sh`.
+- [ ] Tests: replace weak `fooX1` subcase, add `~` coverage.
+- [ ] Minors: no cache write without `Last-Modified` (local py:82-105); zstd db needs Python >= 3.14 (tests use gz, add zstd fixture or fallback); `keep_set()` must check `set(names) == arch_base_names[base]`; `update-list.sh` process substitution hides failures (use temp files); `download-artifact continue-on-error: true` in `build.yml:108-113`.
+- [ ] Decide uncommitted `buildopts.conf` (test switches removed) in `/home/paul/arch-v3-wt-neon` (not part of the branch).
+- [ ] Investigate failed full rebuild run `49128585388` (`build lilv` fails in `build()`).
