@@ -1,9 +1,10 @@
 """End-to-end offline pipeline tests: plan.sh -> build.sh -> publish.sh.
 
-Exercises multi-cycle state.txt transitions across ok, failed, stale (>7d),
-new, split, epoch, point-pkgrel, nocheck, and removed/CachyOS-adopted packages
-using stubbed makepkg/git/sudo/pacman/gh/gpg/repo-add/repo-remove.
+Exercises multi-cycle state.txt transitions across ok, failed, failure timeout,
+stale (>7d), new, split, epoch, point-pkgrel, nocheck, and removed/CachyOS-adopted
+packages using stubbed makepkg/git/sudo/pacman/gh/gpg/repo-add/repo-remove.
 """
+import datetime
 import json
 import os
 import shutil
@@ -16,6 +17,10 @@ try:
     from tests import test_arch_v3 as _base
 except ImportError:
     import test_arch_v3 as _base  # type: ignore[no-redef]
+
+
+def _utc_day(ts: int) -> str:
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d")
 
 
 E2E_GIT_SHIM_CODE = r'''
@@ -534,8 +539,10 @@ class TestPipelineEndToEnd(unittest.TestCase):
         self.assertEqual(c2["build_results"]["alpha"].returncode, 0, c2["build_results"]["alpha"].stderr)
         self.assertEqual(c2["publish_res"].returncode, 0, c2["publish_res"].stderr)
         state2 = h.state_text()
-        self.assertIn("alpha 1.0-1 ok\n", state2)
-        self.assertNotIn("failed", state2)
+        non_comment = [ln for ln in state2.splitlines() if ln and not ln.startswith("#")]
+        self.assertEqual(non_comment, ["alpha 1.0-1 ok"])
+        self.assertNotIn("alpha 1.0-1 failed", state2)
+        self.assertNotIn("# timeout alpha", state2)
         self.assertEqual(h.db_names("db"), ["alpha"])
         self.assertEqual(h.failures_text(), "")
 
@@ -691,6 +698,264 @@ class TestPipelineEndToEnd(unittest.TestCase):
         self.assertIn("ptpkg 1.0-1.1 ok\n", state)
         self.assertIn("nocheckpkg 2.0-1 ok\n", state)
         self.assertEqual(h.failures_text(), "")
+
+    def test_e2e_timeout_three_failing_days_removes_from_repo(self):
+        h = _PipelineHarness(self.root)
+        h.set_arch_dbs(
+            core_entries=[{"name": "beta", "ver": "1.0-1"}],
+            extra_entries=[
+                {"name": "alpha-bin", "base": "alpha", "ver": "1.0-1"},
+                {"name": "alpha-lib", "base": "alpha", "ver": "1.0-1"},
+            ],
+        )
+        h.set_packages(["alpha", "beta"])
+        ok_specs = {
+            "alpha": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "alpha-bin"}, {"name": "alpha-lib"}]},
+            "beta": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "beta"}]},
+        }
+        t_init = _base.utc_epoch(2026, 12, 1, 0)
+        c0 = h.run_cycle(now=t_init, today=_utc_day(t_init), specs=ok_specs)
+        self.assertEqual(c0["publish_res"].returncode, 0, c0["publish_res"].stderr)
+        self.assertEqual(h.db_names("db"), ["alpha-bin", "alpha-lib", "beta"])
+
+        # Arch bumps alpha to 2.0-1 and builds fail check().
+        h.set_arch_dbs(
+            core_entries=[{"name": "beta", "ver": "1.0-1"}],
+            extra_entries=[
+                {"name": "alpha-bin", "base": "alpha", "ver": "2.0-1"},
+                {"name": "alpha-lib", "base": "alpha", "ver": "2.0-1"},
+            ],
+        )
+        fail_specs = {
+            "alpha": {
+                "ver": "2.0",
+                "rel": "1",
+                "subpkgs": [{"name": "alpha-bin"}, {"name": "alpha-lib"}],
+                "fail_check": True,
+            },
+            "beta": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "beta"}]},
+        }
+
+        # Day 1 failure: streak=1, old ok build kept in db/files.
+        t_d1 = _base.utc_epoch(2026, 12, 1, 2)
+        c1 = h.run_cycle(now=t_d1, today=_utc_day(t_d1), specs=fail_specs)
+        self.assertEqual(c1["publish_res"].returncode, 0, c1["publish_res"].stderr)
+        self.assertNotEqual(c1["build_results"]["alpha"].returncode, 0)
+        self.assertEqual(h.db_names("db"), ["alpha-bin", "alpha-lib", "beta"])
+        st1 = h.state_text()
+        self.assertIn("# timeout alpha 1 0 0\n", st1)
+        self.assertIn(f"alpha 1.0-1 ok {t_d1}\n", st1)
+        self.assertIn("alpha 2.0-1 failed 2026-12-01\n", st1)
+        self.assertEqual(h.failures_text(), "alpha 2.0-1 new\n")
+
+        # Same-day forced retry fails: streak stays 1 (not double-counted).
+        t_d1_retry = _base.utc_epoch(2026, 12, 1, 6)
+        c1r = h.run_cycle(now=t_d1_retry, today=_utc_day(t_d1_retry), specs=fail_specs, retry="1")
+        self.assertEqual(c1r["publish_res"].returncode, 0, c1r["publish_res"].stderr)
+        self.assertIn("# timeout alpha 1 0 0\n", h.state_text())
+        self.assertEqual(h.db_names("db"), ["alpha-bin", "alpha-lib", "beta"])
+
+        # Day 2 failure: streak=2, old ok build still kept.
+        t_d2 = _base.utc_epoch(2026, 12, 2, 2)
+        c2 = h.run_cycle(now=t_d2, today=_utc_day(t_d2), specs=fail_specs)
+        self.assertEqual(c2["publish_res"].returncode, 0, c2["publish_res"].stderr)
+        self.assertNotEqual(c2["build_results"]["alpha"].returncode, 0)
+        self.assertEqual(h.db_names("db"), ["alpha-bin", "alpha-lib", "beta"])
+        st2 = h.state_text()
+        self.assertIn("# timeout alpha 2 0 0\n", st2)
+        self.assertIn(f"alpha 1.0-1 ok {t_d1}\n", st2)
+        self.assertIn("alpha 2.0-1 failed 2026-12-02\n", st2)
+        self.assertEqual(h.failures_text(), "alpha 2.0-1 known\n")
+
+        # Day 3 failure: 3 consecutive UTC days -> 1-week timeout, removed from db + files atomically.
+        t_d3 = _base.utc_epoch(2026, 12, 3, 2)
+        until_1w = t_d3 + _base.SEVEN_DAYS
+        c3 = h.run_cycle(now=t_d3, today=_utc_day(t_d3), specs=fail_specs)
+        self.assertEqual(c3["publish_res"].returncode, 0, c3["publish_res"].stderr)
+        self.assertNotEqual(c3["build_results"]["alpha"].returncode, 0)
+        self.assertEqual(h.db_names("db"), ["beta"])
+        self.assertEqual(h.db_names("files"), ["beta"])
+        st3 = h.state_text()
+        self.assertIn(f"# timeout alpha 0 1 {until_1w}\n", st3)
+        self.assertIn("alpha 2.0-1 failed 2026-12-03\n", st3)
+        self.assertNotIn("alpha 1.0-1 ok", st3)
+        self.assertIn(f"# grace alpha-bin-1.0-1.0-x86_64.pkg.tar.zst {t_d3 + 86400}\n", st3)
+        self.assertIn(f"# grace alpha-lib-1.0-1.0-x86_64.pkg.tar.zst {t_d3 + 86400}\n", st3)
+        self.assertTrue((h.rel_dir / "alpha-bin-1.0-1.0-x86_64.pkg.tar.zst").is_file())
+        self.assertTrue((h.rel_dir / "alpha-lib-1.0-1.0-x86_64.pkg.tar.zst").is_file())
+        self.assertEqual(h.failures_text(), "alpha 2.0-1 known\n")
+
+        # During active timeout (1s before expiry): skipped even with RETRY=1 and Arch bump; expired grace deleted.
+        h.set_arch_dbs(
+            core_entries=[{"name": "beta", "ver": "1.0-1"}],
+            extra_entries=[
+                {"name": "alpha-bin", "base": "alpha", "ver": "2.1-1"},
+                {"name": "alpha-lib", "base": "alpha", "ver": "2.1-1"},
+            ],
+        )
+        fixed_specs = {
+            "alpha": {"ver": "2.1", "rel": "1", "subpkgs": [{"name": "alpha-bin"}, {"name": "alpha-lib"}]},
+            "beta": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "beta"}]},
+        }
+        c_mid = h.run_cycle(now=until_1w - 1, today=_utc_day(until_1w - 1), specs=fixed_specs, retry="1")
+        self.assertEqual(c_mid["plan_res"].returncode, 0, c_mid["plan_res"].stderr)
+        self.assertEqual(json.loads(c_mid["plan_out"]["need"]), [])
+        self.assertEqual(c_mid["build_results"], {})
+        self.assertIsNone(c_mid["publish_res"])
+        self.assertEqual(c_mid["prune_res"].returncode, 0, c_mid["prune_res"].stderr)
+        self.assertEqual(h.db_names("db"), ["beta"])
+        self.assertEqual(h.db_names("files"), ["beta"])
+        self.assertFalse((h.rel_dir / "alpha-bin-1.0-1.0-x86_64.pkg.tar.zst").exists())
+        self.assertFalse((h.rel_dir / "alpha-lib-1.0-1.0-x86_64.pkg.tar.zst").exists())
+        self.assertIn(f"# timeout alpha 0 1 {until_1w}\n", h.state_text())
+
+    def test_e2e_timeout_rebuilt_after_one_week(self):
+        h = _PipelineHarness(self.root)
+        h.set_arch_dbs(
+            core_entries=[{"name": "beta", "ver": "1.0-1"}],
+            extra_entries=[{"name": "alpha", "ver": "1.0-1"}],
+        )
+        h.set_packages(["alpha", "beta"])
+        t_init = _base.utc_epoch(2026, 12, 1, 0)
+        init_specs = {
+            "alpha": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "alpha"}]},
+            "beta": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "beta"}]},
+        }
+        self.assertEqual(h.run_cycle(now=t_init, today=_utc_day(t_init), specs=init_specs)["publish_res"].returncode, 0)
+
+        # Bump alpha to 2.0-1 and fail 3 consecutive UTC days -> 1-week timeout & removal.
+        h.set_arch_dbs(
+            core_entries=[{"name": "beta", "ver": "1.0-1"}],
+            extra_entries=[{"name": "alpha", "ver": "2.0-1"}],
+        )
+        fail_specs = {
+            "alpha": {"ver": "2.0", "rel": "1", "subpkgs": [{"name": "alpha"}], "fail_build": True},
+            "beta": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "beta"}]},
+        }
+        fail_days = [
+            _base.utc_epoch(2026, 12, 1, 3),
+            _base.utc_epoch(2026, 12, 2, 3),
+            _base.utc_epoch(2026, 12, 3, 3),
+        ]
+        for ts in fail_days:
+            c = h.run_cycle(now=ts, today=_utc_day(ts), specs=fail_specs)
+            self.assertEqual(c["publish_res"].returncode, 0, c["publish_res"].stderr)
+        until_1w = fail_days[2] + _base.SEVEN_DAYS
+        self.assertEqual(h.db_names("db"), ["beta"])
+        self.assertIn(f"# timeout alpha 0 1 {until_1w}\n", h.state_text())
+
+        # Fix the build; 1s before expiry is still skipped.
+        fixed_specs = {
+            "alpha": {"ver": "2.0", "rel": "1", "subpkgs": [{"name": "alpha"}]},
+            "beta": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "beta"}]},
+        }
+        c_before = h.run_cycle(now=until_1w - 1, today=_utc_day(until_1w - 1), specs=fixed_specs, retry="1")
+        self.assertEqual(c_before["plan_res"].returncode, 0, c_before["plan_res"].stderr)
+        self.assertEqual(json.loads(c_before["plan_out"]["need"]), [])
+        self.assertIsNone(c_before["publish_res"])
+        self.assertEqual(h.db_names("db"), ["beta"])
+
+        # At exact 1-week expiry (scheduled, retry=""): rebuilt and republished back into db + files.
+        c_after = h.run_cycle(now=until_1w, today=_utc_day(until_1w), specs=fixed_specs, retry="")
+        self.assertEqual(c_after["plan_res"].returncode, 0, c_after["plan_res"].stderr)
+        self.assertEqual([x["base"] for x in json.loads(c_after["plan_out"]["need"])], ["alpha"])
+        self.assertEqual(c_after["build_results"]["alpha"].returncode, 0, c_after["build_results"]["alpha"].stderr)
+        self.assertEqual(c_after["publish_res"].returncode, 0, c_after["publish_res"].stderr)
+        self.assertEqual(h.db_names("db"), ["alpha", "beta"])
+        self.assertEqual(h.db_names("files"), ["alpha", "beta"])
+        self.assertTrue((h.rel_dir / "alpha-2.0-1.0-x86_64.pkg.tar.zst").is_file())
+        self.assertTrue((h.rel_dir / "alpha-2.0-1.0-x86_64.pkg.tar.zst.sig").is_file())
+        st_ok = h.state_text()
+        self.assertIn("alpha 2.0-1 ok\n", st_ok)
+        self.assertIn("beta 1.0-1 ok\n", st_ok)
+        self.assertNotIn("alpha 2.0-1 failed", st_ok)
+        self.assertNotIn("# timeout alpha", st_ok)
+        self.assertEqual(h.failures_text(), "")
+
+        # Subsequent cycle 1h later is a complete no-op.
+        c_noop = h.run_cycle(now=until_1w + 3600, today=_utc_day(until_1w + 3600), specs=fixed_specs)
+        self.assertEqual(c_noop["plan_res"].returncode, 0, c_noop["plan_res"].stderr)
+        self.assertEqual(json.loads(c_noop["plan_out"]["need"]), [])
+        self.assertEqual(c_noop["plan_out"]["sync_state"], "false")
+        self.assertIsNone(c_noop["prune_res"])
+        self.assertIsNone(c_noop["publish_res"])
+
+    def test_e2e_timeout_success_resets_rounds_and_streak(self):
+        h = _PipelineHarness(self.root)
+        h.set_arch_dbs(
+            core_entries=[{"name": "beta", "ver": "1.0-1"}],
+            extra_entries=[{"name": "alpha", "ver": "2.0-1"}],
+        )
+        h.set_packages(["alpha", "beta"])
+        fail_specs_20 = {
+            "alpha": {"ver": "2.0", "rel": "1", "subpkgs": [{"name": "alpha"}], "fail_build": True},
+            "beta": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "beta"}]},
+        }
+
+        # Round 1: 3 consecutive failing days -> 1-week timeout (rounds=1).
+        r1_days = [
+            _base.utc_epoch(2026, 12, 1, 4),
+            _base.utc_epoch(2026, 12, 2, 4),
+            _base.utc_epoch(2026, 12, 3, 4),
+        ]
+        for ts in r1_days:
+            c = h.run_cycle(now=ts, today=_utc_day(ts), specs=fail_specs_20)
+            self.assertEqual(c["publish_res"].returncode, 0, c["publish_res"].stderr)
+        until_1w = r1_days[2] + _base.SEVEN_DAYS
+        self.assertIn(f"# timeout alpha 0 1 {until_1w}\n", h.state_text())
+
+        # Round 2: after 1-week expiry, 3 more consecutive failing days -> 3-week timeout (rounds=2).
+        r2_days = [until_1w, until_1w + 86400, until_1w + 2 * 86400]
+        for ts in r2_days:
+            c = h.run_cycle(now=ts, today=_utc_day(ts), specs=fail_specs_20)
+            self.assertEqual(c["publish_res"].returncode, 0, c["publish_res"].stderr)
+        until_3w = r2_days[2] + _base.THREE_WEEKS
+        self.assertIn(f"# timeout alpha 0 2 {until_3w}\n", h.state_text())
+
+        # At 3-week expiry, build succeeds -> transitions to clean ok and resets rounds/streak.
+        ok_specs_20 = {
+            "alpha": {"ver": "2.0", "rel": "1", "subpkgs": [{"name": "alpha"}]},
+            "beta": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "beta"}]},
+        }
+        c_ok = h.run_cycle(now=until_3w, today=_utc_day(until_3w), specs=ok_specs_20)
+        self.assertEqual(c_ok["build_results"]["alpha"].returncode, 0, c_ok["build_results"]["alpha"].stderr)
+        self.assertEqual(c_ok["publish_res"].returncode, 0, c_ok["publish_res"].stderr)
+        self.assertEqual(h.db_names("db"), ["alpha", "beta"])
+        self.assertEqual(h.db_names("files"), ["alpha", "beta"])
+        st_ok = h.state_text()
+        self.assertIn("alpha 2.0-1 ok\n", st_ok)
+        self.assertNotIn("# timeout alpha", st_ok)
+        self.assertNotIn("alpha 2.0-1 failed", st_ok)
+        self.assertEqual(h.failures_text(), "")
+
+        # Later Arch bumps alpha to 3.0-1 and fails 3 consecutive days: timeout must reset to 1 week (rounds=1).
+        h.set_arch_dbs(
+            core_entries=[{"name": "beta", "ver": "1.0-1"}],
+            extra_entries=[{"name": "alpha", "ver": "3.0-1"}],
+        )
+        fail_specs_30 = {
+            "alpha": {"ver": "3.0", "rel": "1", "subpkgs": [{"name": "alpha"}], "fail_check": True},
+            "beta": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "beta"}]},
+        }
+        post_days = [until_3w + 86400, until_3w + 2 * 86400, until_3w + 3 * 86400]
+        c_p1 = h.run_cycle(now=post_days[0], today=_utc_day(post_days[0]), specs=fail_specs_30)
+        self.assertEqual(c_p1["publish_res"].returncode, 0, c_p1["publish_res"].stderr)
+        self.assertIn("# timeout alpha 1 0 0\n", h.state_text())
+        self.assertEqual(h.failures_text(), "alpha 3.0-1 new\n")
+        self.assertEqual(h.db_names("db"), ["alpha", "beta"])
+
+        c_p2 = h.run_cycle(now=post_days[1], today=_utc_day(post_days[1]), specs=fail_specs_30)
+        self.assertEqual(c_p2["publish_res"].returncode, 0, c_p2["publish_res"].stderr)
+        self.assertIn("# timeout alpha 2 0 0\n", h.state_text())
+        self.assertEqual(h.db_names("db"), ["alpha", "beta"])
+
+        c_p3 = h.run_cycle(now=post_days[2], today=_utc_day(post_days[2]), specs=fail_specs_30)
+        self.assertEqual(c_p3["publish_res"].returncode, 0, c_p3["publish_res"].stderr)
+        st_post = h.state_text()
+        self.assertIn(f"# timeout alpha 0 1 {post_days[2] + _base.SEVEN_DAYS}\n", st_post)
+        self.assertNotIn("alpha 2.0-1 ok", st_post)
+        self.assertEqual(h.db_names("db"), ["beta"])
+        self.assertEqual(h.db_names("files"), ["beta"])
 
 
 if __name__ == "__main__":
