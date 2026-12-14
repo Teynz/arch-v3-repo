@@ -9,6 +9,8 @@
 # - Rule 3: keeps an outdated ok build published while now - outdated_since <= 7d
 #   (recording outdated_since on first divergence, never resetting on later Arch bumps);
 #   prunes once > 7d, dropped from packages.txt, gone from Arch, or shipped by CachyOS.
+# - Failure timeout: skips pkgbases in active timeout (NOW < timeout_until) and prunes
+#   any lingering ok entry until the timeout expires.
 set -euo pipefail
 
 ARCH_SYNC_DIR=${ARCH_SYNC_DIR:-/var/lib/pacman/sync}
@@ -19,6 +21,9 @@ TODAY=${TODAY:-$(date -u -d "@$NOW" +%F)}
 MAX_LAG_SECONDS=${MAX_LAG_SECONDS:-604800}      # 7 days
 HEARTBEAT_SECONDS=${HEARTBEAT_SECONDS:-86400}   # refresh signed state.txt daily
 GITHUB_OUTPUT=${GITHUB_OUTPUT:-/dev/stdout}
+
+[[ $NOW =~ ^[0-9]+$ ]] || { echo "ERROR: invalid NOW '$NOW'" >&2; exit 1; }
+[[ $TODAY =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "ERROR: invalid TODAY '$TODAY'" >&2; exit 1; }
 
 if [ -z "${SKIP_PACMAN_INSTALL:-}" ]; then
   pacman -Syu --noconfirm --needed jq
@@ -177,21 +182,42 @@ else
   esac
 fi
 
-declare -A ok=() outdated=() failed=() fdate=()
+declare -A ok=() outdated=() failed=() fdate=() timeout_until=() seen_timeout=()
 state_generated=""
 grace_expired=0
 while IFS= read -r line || [ -n "$line" ]; do
   [ -n "$line" ] || continue
   if [[ $line =~ ^#\ generated\ ([0-9]+)$ ]]; then
+    if [ -n "$state_generated" ]; then
+      echo "ERROR: duplicate generated line in state.txt" >&2; exit 1
+    fi
     state_generated=${BASH_REMATCH[1]}
     continue
   fi
-  if [[ $line =~ ^#\ grace\ ([^[:space:]]+)\ ([0-9]+)$ ]]; then
+  if [[ $line == '# generated' || $line == '# generated '* ]]; then
+    echo "ERROR: malformed generated line in state.txt: $line" >&2; exit 1
+  fi
+  if [[ $line =~ ^#\ grace\ ([A-Za-z0-9@_+][A-Za-z0-9@._+~:-]*)\ ([0-9]+)$ ]]; then
     deadline=${BASH_REMATCH[2]}
     if (( NOW >= deadline )); then
       grace_expired=1
     fi
     continue
+  fi
+  if [[ $line == '# grace' || $line == '# grace '* ]]; then
+    echo "ERROR: malformed grace line in state.txt: $line" >&2; exit 1
+  fi
+  if [[ $line =~ ^#\ timeout\ ([A-Za-z0-9@_][A-Za-z0-9@._+-]*)\ ([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]]; then
+    tb=${BASH_REMATCH[1]}
+    if [ -n "${seen_timeout[$tb]:-}" ]; then
+      echo "ERROR: duplicate timeout line for '$tb' in state.txt" >&2; exit 1
+    fi
+    seen_timeout[$tb]=1
+    timeout_until[$tb]=$(( 10#${BASH_REMATCH[4]} ))
+    continue
+  fi
+  if [[ $line == '# timeout' || $line == '# timeout '* ]]; then
+    echo "ERROR: malformed timeout line in state.txt: $line" >&2; exit 1
   fi
   [[ $line == \#* ]] && continue
   read -r b v s d extra <<<"$line"
@@ -208,6 +234,9 @@ while IFS= read -r line || [ -n "$line" ]; do
     fi
   elif [ "$s" = failed ]; then
     failed[$b]=$v
+    if [ -n "${d:-}" ]; then
+      [[ $d =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "ERROR: invalid failed date '$d' in state.txt" >&2; exit 1; }
+    fi
     fdate[$b]=${d:-}
   else
     echo "ERROR: invalid status '$s' in state.txt" >&2; exit 1
@@ -250,7 +279,7 @@ for b in "${want[@]}"; do
   if [ -z "$v" ]; then
     echo "::warning::$b not in Arch core/extra"
     if [ -n "${ok[$b]:-}" ]; then stale+=("$b"); fi
-    if [ -n "${ok[$b]:-}" ] || [ -n "${failed[$b]:-}" ]; then
+    if [ -n "${ok[$b]:-}" ] || [ -n "${failed[$b]:-}" ] || [ -n "${seen_timeout[$b]:-}" ]; then
       drop+=("$b")
     fi
     continue
@@ -259,9 +288,16 @@ for b in "${want[@]}"; do
   if in_cachy "$b"; then
     echo "skip $b (shipped by CachyOS)"
     if [ -n "${ok[$b]:-}" ]; then stale+=("$b"); fi
-    if [ -n "${ok[$b]:-}" ] || [ -n "${failed[$b]:-}" ]; then
+    if [ -n "${ok[$b]:-}" ] || [ -n "${failed[$b]:-}" ] || [ -n "${seen_timeout[$b]:-}" ]; then
       drop+=("$b")
     fi
+    continue
+  fi
+
+  t_until=${timeout_until[$b]:-0}
+  if (( t_until > NOW )); then
+    echo "skip $b (in failure timeout until $t_until)"
+    if [ -n "${ok[$b]:-}" ]; then stale+=("$b"); fi
     continue
   fi
 
@@ -285,7 +321,7 @@ for b in "${want[@]}"; do
     fi
   fi
 
-  if [ "${failed[$b]:-}" = "$v" ] && [ -z "$RETRY" ] && [ "${fdate[$b]:-}" = "$TODAY" ]; then
+  if [ "${failed[$b]:-}" = "$v" ] && [ -z "$RETRY" ] && [ "${fdate[$b]:-}" = "$TODAY" ] && (( t_until == 0 )); then
     echo "skip $b $v (failed today)"
     continue
   fi
@@ -310,6 +346,11 @@ for b in "${!ok[@]}"; do
   fi
 done
 for b in "${!failed[@]}"; do
+  if [ -z "${want_map[$b]:-}" ]; then
+    drop+=("$b")
+  fi
+done
+for b in "${!seen_timeout[@]}"; do
   if [ -z "${want_map[$b]:-}" ]; then
     drop+=("$b")
   fi

@@ -60,6 +60,8 @@ MAX_FUTURE_SKEW = 300          # 5-minute clock skew tolerance on signed timesta
 SERVED_TTL = 24 * 3600         # keep redirect allow-list entries for 24 h
 MEMBER_RE = re.compile(r"([A-Za-z0-9@_+][A-Za-z0-9@._+~:-]*)(?:/(desc|files))?/?")   # dir = name-[epoch:]ver-rel
 FILE_RE = re.compile(r"/([A-Za-z0-9@_+][A-Za-z0-9@._+~-]*\.pkg\.tar\.(?:zst|xz|gz)(?:\.sig)?)")
+TIMEOUT_RE = re.compile(r"# timeout ([A-Za-z0-9@_][A-Za-z0-9@._+-]*) ([0-9]+) ([0-9]+) ([0-9]+)")
+DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 def _cache_dir():
@@ -386,18 +388,32 @@ def vercmp(a, b):
 
 
 def parse_state(text, now):
-    """Parse signed state.txt. Returns {'generated': int, 'outdated': {base: (ver, since)}} or None."""
+    """Parse signed state.txt. Returns {'generated': int, 'outdated': {base: (ver, since)}, 'timeouts': {base: until}} or None."""
     generated = None
     outdated = {}
+    timeouts = {}
+    seen_timeout = set()
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
             continue
-        if line.startswith("# generated "):
+        if line == "# generated" or line.startswith("# generated "):
             parts = line.split()
             if generated is not None or len(parts) != 3 or not (parts[2].isascii() and parts[2].isdigit()):
                 return None
             generated = int(parts[2])
+            continue
+        if line == "# timeout" or line.startswith("# timeout "):
+            m = TIMEOUT_RE.fullmatch(line)
+            if not m:
+                return None
+            tbase = m.group(1)
+            if tbase in seen_timeout:
+                return None
+            seen_timeout.add(tbase)
+            until = int(m.group(4))
+            if until > 0:
+                timeouts[tbase] = until
             continue
         if line.startswith("#"):
             continue
@@ -412,13 +428,16 @@ def parse_state(text, now):
                 outdated[base] = (ver, int(parts[3]))
             elif len(parts) != 3:
                 return None
-        elif len(parts) not in (3, 4):
+        elif len(parts) == 4:
+            if not DATE_RE.fullmatch(parts[3]):
+                return None
+        elif len(parts) != 3:
             return None
     if generated is None:
         return None
     if now - generated > MAX_LAG or generated - now > MAX_FUTURE_SKEW:
         return None
-    return {"generated": generated, "outdated": outdated}
+    return {"generated": generated, "outdated": outdated, "timeouts": timeouts}
 
 
 def upstream(kind):
@@ -503,6 +522,11 @@ def keep_set(v3db, now=None):
         # Pkgbase-atomic: arch-v3 must provide the exact subpackage set Arch ships for this base.
         if base not in arch_base_names or len(names) != len(set(names)) or set(names) != arch_base_names[base]:
             continue
+        if not state_loaded:
+            state = upstream_state(now)
+            state_loaded = True
+        if state is not None and state["timeouts"].get(base, 0) > now:
+            continue
 
         all_exact = True
         all_lagged_or_exact = True
@@ -526,9 +550,6 @@ def keep_set(v3db, now=None):
 
         if not all_lagged_or_exact:
             continue
-        if not state_loaded:
-            state = upstream_state(now)
-            state_loaded = True
         if state is None:
             continue
 

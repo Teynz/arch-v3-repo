@@ -3,13 +3,16 @@
 # state.txt (signed with state.txt.sig):
 #   # generated <utc-epoch>
 #   # grace <asset> <delete-after-utc-epoch>
+#   # timeout <pkgbase> <streak> <rounds> <until-utc-epoch>
 #   <pkgbase> <arch-version> ok [<outdated-since-utc-epoch>]
 #   <pkgbase> <arch-version> failed <YYYY-MM-DD>
 # 1. PRUNE=1: removes pkgbases in $STALE from db + ok state, removes $DROP from all state,
 #    persists $OUTDATED timestamps, refreshes signed state.txt, and deletes expired grace assets.
 # 2. Publish (PRUNE empty): adds verified builds from ../pkgs/pkg-<base>/ (replacing old subpackages
-#    of each succeeded pkgbase); failed builds keep any still-valid (<= 7d) ok build intact and record
-#    a failed entry (retried once per UTC day and on push/manual runs).
+#    of each succeeded pkgbase); failed builds keep any still-valid (<= 7d) ok build intact until
+#    FAIL_TIMEOUT_DAYS (default 3) consecutive UTC failure days trigger a failure timeout (1 week
+#    first round, 3 weeks every further round), removing the pkgbase from db/files immediately;
+#    never uploads a pkgbase in active timeout; a successful build resets failure/timeout counters.
 # Upload order: packages + signatures, then files + sig, then db + sig, then state + sig;
 # replaced/removed package assets are retained for GRACE_SECONDS (default 24h) before deletion.
 set -euo pipefail
@@ -17,12 +20,23 @@ R=arch-v3 T=repo
 NOW=${NOW:-$(date -u +%s)}
 TODAY=${TODAY:-$(date -u -d "@$NOW" +%F)}
 GRACE_SECONDS=${GRACE_SECONDS:-86400}
+FAIL_TIMEOUT_DAYS=${FAIL_TIMEOUT_DAYS:-3}
+TIMEOUT_FIRST_SECONDS=${TIMEOUT_FIRST_SECONDS:-604800}      # 1 week
+TIMEOUT_REPEAT_SECONDS=${TIMEOUT_REPEAT_SECONDS:-1814400}   # 3 weeks
 STALE=${STALE:-[]}
 DROP=${DROP:-[]}
 NEED=${NEED:-[]}
 [ -n "${NEED_PKGS:-}" ] || NEED_PKGS='{}'
 BUILDOPTS_FILE=${BUILDOPTS_FILE:-$PWD/buildopts.conf}
 [[ $BUILDOPTS_FILE == /* ]] || BUILDOPTS_FILE=$PWD/$BUILDOPTS_FILE
+
+[[ $NOW =~ ^[0-9]+$ ]] || { echo "ERROR: invalid NOW '$NOW'" >&2; exit 1; }
+[[ $TODAY =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "ERROR: invalid TODAY '$TODAY'" >&2; exit 1; }
+today_epoch=$(date -u -d "$TODAY" +%s) || { echo "ERROR: invalid TODAY date '$TODAY'" >&2; exit 1; }
+YESTERDAY=$(date -u -d "@$(( today_epoch - 86400 ))" +%F)
+[[ $FAIL_TIMEOUT_DAYS =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: invalid FAIL_TIMEOUT_DAYS '$FAIL_TIMEOUT_DAYS'" >&2; exit 1; }
+[[ $TIMEOUT_FIRST_SECONDS =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: invalid TIMEOUT_FIRST_SECONDS '$TIMEOUT_FIRST_SECONDS'" >&2; exit 1; }
+[[ $TIMEOUT_REPEAT_SECONDS =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: invalid TIMEOUT_REPEAT_SECONDS '$TIMEOUT_REPEAT_SECONDS'" >&2; exit 1; }
 
 if [ -z "${SKIP_PACMAN_INSTALL:-}" ]; then
   pacman -Syu --noconfirm --needed github-cli jq
@@ -126,7 +140,7 @@ fetch() {   # 0 = downloaded, 1 = asset absent, download error = abort
 if fetch state.txt; then
   if fetch state.txt.sig; then
     verify_sig state.txt.sig state.txt || { echo "ERROR: state.txt signature invalid" >&2; exit 1; }
-  elif grep -Eq '^# (generated|grace) | ok [0-9]+' state.txt; then
+  elif grep -Eq '^# (generated|grace|timeout)( |$)| ok [0-9]+' state.txt; then
     echo "ERROR: missing state.txt.sig for signed-format state.txt" >&2; exit 1
   fi
 else
@@ -134,14 +148,40 @@ else
 fi
 
 declare -A prev_ok=() prev_outdated=() prev_fail=() prev_fdate=() had_fail=() grace=()
+declare -A prev_streak=() prev_rounds=() prev_until=() seen_timeout=()
+state_generated=""
 while IFS= read -r line || [ -n "$line" ]; do
   [ -n "$line" ] || continue
+  if [[ $line =~ ^#\ generated\ ([0-9]+)$ ]]; then
+    if [ -n "$state_generated" ]; then
+      echo "ERROR: duplicate generated line in state.txt" >&2; exit 1
+    fi
+    state_generated=${BASH_REMATCH[1]}
+    continue
+  fi
+  if [[ $line == '# generated' || $line == '# generated '* ]]; then
+    echo "ERROR: malformed generated line in state.txt: $line" >&2; exit 1
+  fi
   if [[ $line =~ ^#\ grace\ ([A-Za-z0-9@_+][A-Za-z0-9@._+~:-]*)\ ([0-9]+)$ ]]; then
     grace[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
     continue
   fi
-  if [[ $line == '# grace '* ]]; then
+  if [[ $line == '# grace' || $line == '# grace '* ]]; then
     echo "ERROR: malformed grace line in state.txt: $line" >&2; exit 1
+  fi
+  if [[ $line =~ ^#\ timeout\ ([A-Za-z0-9@_][A-Za-z0-9@._+-]*)\ ([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]]; then
+    tb=${BASH_REMATCH[1]}
+    if [ -n "${seen_timeout[$tb]:-}" ]; then
+      echo "ERROR: duplicate timeout line for '$tb' in state.txt" >&2; exit 1
+    fi
+    seen_timeout[$tb]=1
+    prev_streak[$tb]=$(( 10#${BASH_REMATCH[2]} ))
+    prev_rounds[$tb]=$(( 10#${BASH_REMATCH[3]} ))
+    prev_until[$tb]=$(( 10#${BASH_REMATCH[4]} ))
+    continue
+  fi
+  if [[ $line == '# timeout' || $line == '# timeout '* ]]; then
+    echo "ERROR: malformed timeout line in state.txt: $line" >&2; exit 1
   fi
   [[ $line == \#* ]] && continue
   read -r b v s d extra <<<"$line"
@@ -158,12 +198,23 @@ while IFS= read -r line || [ -n "$line" ]; do
     fi
   elif [ "$s" = failed ]; then
     prev_fail[$b]=$v
+    if [ -n "${d:-}" ]; then
+      [[ $d =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "ERROR: invalid failed date '$d' in state.txt" >&2; exit 1; }
+    fi
     prev_fdate[$b]=${d:-}
     had_fail[$b]=1
   else
     echo "ERROR: invalid status '$s' in state.txt" >&2; exit 1
   fi
 done < state.txt
+
+for b in "${!prev_fail[@]}"; do
+  if [ -z "${seen_timeout[$b]:-}" ]; then
+    prev_streak[$b]=1
+    prev_rounds[$b]=0
+    prev_until[$b]=0
+  fi
+done
 
 # Repo-wipe guard: .db and .files must agree, and never start empty if state.txt lists ok builds.
 have_db=0; have_files=0
@@ -201,8 +252,16 @@ done < "$tmp/stale.txt"
 while IFS= read -r b || [ -n "$b" ]; do
   [ -n "$b" ] || continue
   [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe DROP pkgbase '$b'" >&2; exit 1; }
-  unset "prev_ok[$b]" "prev_outdated[$b]" "prev_fail[$b]" "prev_fdate[$b]"
+  unset "prev_ok[$b]" "prev_outdated[$b]" "prev_fail[$b]" "prev_fdate[$b]" "prev_streak[$b]" "prev_rounds[$b]" "prev_until[$b]"
 done < "$tmp/drop.txt"
+
+for b in "${!prev_ok[@]}"; do
+  t_until=${prev_until[$b]:-0}
+  if (( t_until > NOW )); then
+    unset "prev_ok[$b]" "prev_outdated[$b]"
+    printf '%s\n' "$b" >> "$tmp/stale.txt"
+  fi
+done
 
 if (( have_db == 1 )) && [ -s "$tmp/stale.txt" ]; then
   db_names_for_bases "$R.db.tar.zst" "$tmp/stale.txt" > "$tmp/old_pkgs.txt"
@@ -288,6 +347,13 @@ if [ -z "${PRUNE:-}" ]; then
     [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe NEED pkgbase '$b'" >&2; exit 1; }
     [[ $v =~ ^([0-9]+:)?[A-Za-z0-9._+~]+-[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: unsafe NEED pkgver '$v'" >&2; exit 1; }
     (( ${exp_pkg_cnt[$b]:-0} > 0 )) || { echo "ERROR: missing NEED_PKGS allow-list for $b" >&2; exit 1; }
+    t_until=${prev_until[$b]:-0}
+    if (( t_until > NOW )); then
+      echo "ERROR: refusing to publish $b: in failure timeout until $t_until (now=$NOW)" >&2
+      unset "prev_ok[$b]" "prev_outdated[$b]"
+      replaced_bases+=("$b")
+      continue
+    fi
     art_dir="../pkgs/pkg-$b"
     files=()
     if [ -d "$art_dir" ]; then
@@ -482,13 +548,40 @@ if [ -z "${PRUNE:-}" ]; then
   done
   for b in "${!succeeded_ver[@]}"; do
     prev_ok[$b]=${succeeded_ver[$b]}
-    unset "prev_outdated[$b]" "prev_fail[$b]" "prev_fdate[$b]"
+    unset "prev_outdated[$b]" "prev_fail[$b]" "prev_fdate[$b]" "prev_streak[$b]" "prev_rounds[$b]" "prev_until[$b]"
   done
   if (( ${#failed_lines[@]} )); then
     for fl in "${failed_lines[@]}"; do
       IFS=$'\t' read -r b v force_new <<<"$fl"
+      old_fdate=${prev_fdate[$b]:-}
+      old_streak=${prev_streak[$b]:-0}
+      old_rounds=${prev_rounds[$b]:-0}
+      if (( old_streak > 0 )) && [ "$old_fdate" = "$TODAY" ]; then
+        new_streak=$old_streak
+      elif (( old_streak > 0 )) && [ "$old_fdate" = "$YESTERDAY" ]; then
+        new_streak=$(( old_streak + 1 ))
+      else
+        new_streak=1
+      fi
       prev_fail[$b]=$v
       prev_fdate[$b]=$TODAY
+      if (( new_streak >= FAIL_TIMEOUT_DAYS )); then
+        new_rounds=$(( old_rounds + 1 ))
+        if (( new_rounds == 1 )); then
+          dur=$TIMEOUT_FIRST_SECONDS
+        else
+          dur=$TIMEOUT_REPEAT_SECONDS
+        fi
+        prev_streak[$b]=0
+        prev_rounds[$b]=$new_rounds
+        prev_until[$b]=$(( NOW + dur ))
+        unset "prev_ok[$b]" "prev_outdated[$b]"
+        replaced_bases+=("$b")
+      else
+        prev_streak[$b]=$new_streak
+        prev_rounds[$b]=$old_rounds
+        prev_until[$b]=0
+      fi
       if [ "$force_new" != 1 ] && [ -n "${had_fail[$b]:-}" ]; then
         echo "$b $v known" >> ../failures.txt
       else
@@ -565,11 +658,24 @@ for a in "${!all_assets[@]}"; do
   fi
 done
 
+timeout_lines=()
+for b in "${!prev_streak[@]}"; do
+  st=${prev_streak[$b]:-0}
+  rd=${prev_rounds[$b]:-0}
+  un=${prev_until[$b]:-0}
+  if (( st > 0 || rd > 0 || un > 0 )); then
+    timeout_lines+=("# timeout $b $st $rd $un")
+  fi
+done
+
 {
   echo "# generated $NOW"
   echo "# pkgbase arch-version ok [outdated_since] | failed YYYY-MM-DD"
   if (( ${#grace_lines[@]} )); then
     printf '%s\n' "${grace_lines[@]}" | sort
+  fi
+  if (( ${#timeout_lines[@]} )); then
+    printf '%s\n' "${timeout_lines[@]}" | sort
   fi
   {
     for b in "${!prev_ok[@]}"; do
@@ -580,7 +686,11 @@ done
       fi
     done
     for b in "${!prev_fail[@]}"; do
-      printf '%s %s failed %s\n' "$b" "${prev_fail[$b]}" "${prev_fdate[$b]}"
+      if [ -n "${prev_fdate[$b]:-}" ]; then
+        printf '%s %s failed %s\n' "$b" "${prev_fail[$b]}" "${prev_fdate[$b]}"
+      else
+        printf '%s %s failed\n' "$b" "${prev_fail[$b]}"
+      fi
     done
   } | sort
 } > state.txt

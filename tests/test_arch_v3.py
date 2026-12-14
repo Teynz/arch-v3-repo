@@ -3,6 +3,7 @@
 Runnable offline with no external dependencies, network, systemd, or /etc access:
     python3 -I -m unittest
 """
+import datetime
 import email.utils
 import hashlib
 import importlib.util
@@ -30,7 +31,12 @@ PUBLISH_SH = REPO_ROOT / "publish.sh"
 UPDATE_LIST_SH = REPO_ROOT / "update-list.sh"
 BUILDOPTS_CONF = REPO_ROOT / "buildopts.conf"
 SEVEN_DAYS = 7 * 86400
+THREE_WEEKS = 21 * 86400
 MOCK_FPR = "961B79D8618A4C989D5296C9991A2D2746959E13"
+
+
+def utc_epoch(year, month, day, hour=0, minute=0, second=0):
+    return int(datetime.datetime(year, month, day, hour, minute, second, tzinfo=datetime.timezone.utc).timestamp())
 
 
 def load_local_module():
@@ -2806,6 +2812,615 @@ class TestUpdateListFailureHandling(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0, "expected abort on invalid exclude.txt regex")
         self.assertEqual((self.work_dir / "packages.txt").read_text(encoding="utf-8"), "sentinel\n")
         self.assertFalse((self.work_dir / "packages.txt.tmp").exists())
+
+
+class TestFailureTimeoutPolicy(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.arch_dir = self.root / "arch"
+        self.cachy_dir = self.root / "cachy"
+        self.bin_dir = self.root / "bin"
+        self.rel_dir = self.root / "release_assets"
+        self.work_dir = self.root / "work"
+        self.gh_log = self.root / "gh.jsonl"
+        for d in (self.arch_dir, self.cachy_dir, self.bin_dir, self.rel_dir, self.work_dir):
+            d.mkdir()
+        (self.work_dir / "buildopts.conf").write_text("", encoding="utf-8")
+        write_py_shim(self.bin_dir, "gh", GH_SHIM_CODE)
+        write_py_shim(self.bin_dir, "gpg", GPG_SHIM_CODE)
+        write_py_shim(self.bin_dir, "repo-remove", REPO_REMOVE_SHIM_CODE)
+        write_py_shim(self.bin_dir, "repo-add", REPO_ADD_SHIM_CODE)
+        if shutil.which("jq") is None:
+            write_py_shim(self.bin_dir, "jq", JQ_SHIM_CODE)
+        self._write_default_cachy()
+
+    def _write_default_cachy(self, overrides=None):
+        repos = {
+            "cachyos-v3": [{"name": "cv3-pkg", "ver": "1.0-1"}],
+            "cachyos-core-v3": [{"name": "ccore-pkg", "ver": "1.0-1"}],
+            "cachyos-extra-v3": [{"name": "cextra-pkg", "ver": "1.0-1"}],
+            "cachyos": [{"name": "cbase-pkg", "ver": "1.0-1"}],
+        }
+        if overrides:
+            repos.update(overrides)
+        for repo, entries in repos.items():
+            (self.cachy_dir / f"{repo}.db").write_bytes(make_db_tar(entries))
+
+    def _put_signed_asset(self, name, data):
+        (self.rel_dir / name).write_bytes(data)
+        (self.rel_dir / f"{name}.sig").write_bytes(mock_sig(data))
+
+    def _run_plan(self, packages, now, state_text=None, retry="", today=None):
+        pkg_file = self.root / "packages.txt"
+        pkg_file.write_text("\n".join(packages) + "\n", encoding="utf-8")
+        state_file = self.root / "plan_state.txt"
+        if state_text is None:
+            rel_state = self.rel_dir / "state.txt"
+            if rel_state.is_file():
+                state_file.write_bytes(rel_state.read_bytes())
+            elif state_file.exists():
+                state_file.unlink()
+        else:
+            state_file.write_text(state_text, encoding="utf-8")
+        out_file = self.root / "github_output.txt"
+        if out_file.exists():
+            out_file.unlink()
+        env = {
+            "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "SKIP_PACMAN_INSTALL": "1",
+            "ARCH_SYNC_DIR": str(self.arch_dir),
+            "CACHY_DB_DIR": str(self.cachy_dir),
+            "STATE_FILE": str(state_file),
+            "PACKAGES_FILE": str(pkg_file),
+            "GITHUB_OUTPUT": str(out_file),
+            "NOW": str(now),
+            "RETRY": retry,
+        }
+        if today is not None:
+            env["TODAY"] = today
+        res = subprocess.run(["bash", str(PLAN_SH)], cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
+        outputs = {}
+        if out_file.is_file():
+            for ln in out_file.read_text(encoding="utf-8").splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    outputs[k] = v
+        return res, outputs
+
+    def _run_publish(self, extra_env):
+        repo_sub = self.work_dir / "repo"
+        if repo_sub.exists():
+            shutil.rmtree(repo_sub)
+        env = {
+            "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "SKIP_PACMAN_INSTALL": "1",
+            "GITHUB_REPOSITORY": "owner/arch-v3-repo",
+            "GPG_PRIVATE_KEY": "MOCK-PRIVATE-KEY",
+            "MOCK_RELEASE_DIR": str(self.rel_dir),
+            "MOCK_GH_LOG": str(self.gh_log),
+        }
+        env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(PUBLISH_SH)],
+            cwd=self.work_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def _clear_pkgs_dir(self):
+        pkgs_dir = self.work_dir / "pkgs"
+        if pkgs_dir.exists():
+            shutil.rmtree(pkgs_dir)
+
+    def test_consecutive_days_trigger_1w_then_3w_and_repeat_3w_timeout(self):
+        t_day1 = utc_epoch(2026, 12, 1, 2)
+        t_day2 = utc_epoch(2026, 12, 2, 2)
+        t_day3 = utc_epoch(2026, 12, 3, 2)
+        until_1w = t_day3 + SEVEN_DAYS
+
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([{"name": "keeppkg", "ver": "1.0-1"}]))
+        (self.arch_dir / "extra.db").write_bytes(make_db_tar([
+            {"name": "lilv", "base": "lilv", "ver": "2.0-1"},
+            {"name": "lilv-docs", "base": "lilv", "ver": "2.0-1"},
+        ]))
+        entries = [
+            {"name": "keeppkg", "base": "keeppkg", "ver": "1.0-1.0", "filename": "keeppkg-1.0-1.0-x86_64.pkg.tar.zst"},
+            {"name": "lilv", "base": "lilv", "ver": "1.0-1.0", "filename": "lilv-1.0-1.0-x86_64.pkg.tar.zst"},
+            {"name": "lilv-docs", "base": "lilv", "ver": "1.0-1.0", "filename": "lilv-docs-1.0-1.0-x86_64.pkg.tar.zst"},
+        ]
+        self._put_signed_asset("arch-v3.db", make_db_tar(entries))
+        self._put_signed_asset("arch-v3.files", make_db_tar(entries, include_files=True))
+        for e in entries:
+            self._put_signed_asset(e["filename"], make_pkg_tar(e["name"], e["base"], e["ver"]))
+        self._put_signed_asset(
+            "state.txt",
+            f"# generated {t_day1}\nkeeppkg 1.0-1 ok\nlilv 1.0-1 ok {t_day1}\n".encode("utf-8"),
+        )
+
+        # Day 1 failure: streak=1, lilv still kept in db/files (<=7d lag)
+        res, out = self._run_plan(["keeppkg", "lilv"], now=t_day1)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual([x["base"] for x in json.loads(out["need"])], ["lilv"])
+        res = self._run_publish({
+            "NEED": out["need"],
+            "NEED_PKGS": out["need_pkgs"],
+            "OUTDATED": out["outdated"],
+            "NOW": str(t_day1),
+            "GRACE_SECONDS": "86400",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["keeppkg", "lilv", "lilv-docs"])
+        st1 = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn("# timeout lilv 1 0 0\n", st1)
+        self.assertIn("lilv 1.0-1 ok ", st1)
+        self.assertIn("lilv 2.0-1 failed 2026-12-01\n", st1)
+
+        # Day 2 failure: streak=2, lilv still kept in db/files
+        res, out = self._run_plan(["keeppkg", "lilv"], now=t_day2)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual([x["base"] for x in json.loads(out["need"])], ["lilv"])
+        res = self._run_publish({
+            "NEED": out["need"],
+            "NEED_PKGS": out["need_pkgs"],
+            "OUTDATED": out["outdated"],
+            "NOW": str(t_day2),
+            "GRACE_SECONDS": "86400",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["keeppkg", "lilv", "lilv-docs"])
+        st2 = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn("# timeout lilv 2 0 0\n", st2)
+        self.assertIn("lilv 2.0-1 failed 2026-12-02\n", st2)
+
+        # Day 3 failure: 3 consecutive days -> 1-week timeout, removed from db + files atomically
+        res, out = self._run_plan(["keeppkg", "lilv"], now=t_day3)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual([x["base"] for x in json.loads(out["need"])], ["lilv"])
+        res = self._run_publish({
+            "NEED": out["need"],
+            "NEED_PKGS": out["need_pkgs"],
+            "OUTDATED": out["outdated"],
+            "NOW": str(t_day3),
+            "GRACE_SECONDS": "86400",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["keeppkg"])
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.files").read_bytes()), ["keeppkg"])
+        st3 = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn(f"# timeout lilv 0 1 {until_1w}\n", st3)
+        self.assertIn("lilv 2.0-1 failed 2026-12-03\n", st3)
+        self.assertNotIn("lilv 1.0-1 ok", st3)
+        self.assertIn(f"# grace lilv-1.0-1.0-x86_64.pkg.tar.zst {t_day3 + 86400}\n", st3)
+        self.assertIn(f"# grace lilv-docs-1.0-1.0-x86_64.pkg.tar.zst {t_day3 + 86400}\n", st3)
+        self.assertEqual((self.rel_dir / "state.txt.sig").read_bytes(), mock_sig(st3.encode("utf-8")))
+
+        # 1 second before 1-week timeout expires: skipped even with RETRY=1 and Arch bump
+        (self.arch_dir / "extra.db").write_bytes(make_db_tar([
+            {"name": "lilv", "base": "lilv", "ver": "2.1-1"},
+            {"name": "lilv-docs", "base": "lilv", "ver": "2.1-1"},
+        ]))
+        res, out = self._run_plan(["keeppkg", "lilv"], now=until_1w - 1, retry="1")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(out["need"]), [])
+
+        # At exact 1-week expiry (2026-12-10): bot retries; 3 consecutive failures -> 3-week timeout
+        t_r2 = [until_1w, until_1w + 86400, until_1w + 2 * 86400]
+        for idx, ts in enumerate(t_r2, start=1):
+            res, out = self._run_plan(["keeppkg", "lilv"], now=ts)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual([x["base"] for x in json.loads(out["need"])], ["lilv"], f"round 2 day {idx}")
+            res = self._run_publish({
+                "NEED": out["need"],
+                "NEED_PKGS": out["need_pkgs"],
+                "OUTDATED": out["outdated"],
+                "NOW": str(ts),
+                "GRACE_SECONDS": "86400",
+            })
+            self.assertEqual(res.returncode, 0, res.stderr)
+        until_3w_1 = t_r2[2] + THREE_WEEKS
+        st_r2 = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn(f"# timeout lilv 0 2 {until_3w_1}\n", st_r2)
+
+        # 1 second before 3-week timeout expires: still skipped even with RETRY=1
+        res, out = self._run_plan(["keeppkg", "lilv"], now=until_3w_1 - 1, retry="1")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(out["need"]), [])
+
+        # Round 3: at exact 3-week expiry, 3 consecutive failures -> another 3-week timeout
+        t_r3 = [until_3w_1, until_3w_1 + 86400, until_3w_1 + 2 * 86400]
+        for idx, ts in enumerate(t_r3, start=1):
+            res, out = self._run_plan(["keeppkg", "lilv"], now=ts)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual([x["base"] for x in json.loads(out["need"])], ["lilv"], f"round 3 day {idx}")
+            res = self._run_publish({
+                "NEED": out["need"],
+                "NEED_PKGS": out["need_pkgs"],
+                "OUTDATED": out["outdated"],
+                "NOW": str(ts),
+                "GRACE_SECONDS": "86400",
+            })
+            self.assertEqual(res.returncode, 0, res.stderr)
+        until_3w_2 = t_r3[2] + THREE_WEEKS
+        st_r3 = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn(f"# timeout lilv 0 3 {until_3w_2}\n", st_r3)
+        res, out = self._run_plan(["keeppkg", "lilv"], now=until_3w_2 - 1, retry="1")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(out["need"]), [])
+
+    def test_same_day_retries_not_double_counted_and_gap_resets_streak(self):
+        t_d1_a = utc_epoch(2026, 12, 1, 1)
+        t_d1_b = utc_epoch(2026, 12, 1, 5)
+        t_d1_c = utc_epoch(2026, 12, 1, 19)
+        t_d2_a = utc_epoch(2026, 12, 2, 1)
+        t_d2_b = utc_epoch(2026, 12, 2, 12)
+        t_d4 = utc_epoch(2026, 12, 4, 1)  # skipped 2026-12-03
+
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([{"name": "foo", "ver": "2.0-1"}]))
+        (self.arch_dir / "extra.db").write_bytes(make_db_tar([{"name": "other", "ver": "1.0-1"}]))
+        entries = [{"name": "foo", "base": "foo", "ver": "1.0-1.0", "filename": "foo-1.0-1.0-x86_64.pkg.tar.zst"}]
+        self._put_signed_asset("arch-v3.db", make_db_tar(entries))
+        self._put_signed_asset("arch-v3.files", make_db_tar(entries, include_files=True))
+        self._put_signed_asset("foo-1.0-1.0-x86_64.pkg.tar.zst", make_pkg_tar("foo", "foo", "1.0-1.0"))
+        self._put_signed_asset("state.txt", f"# generated {t_d1_a}\nfoo 1.0-1 ok {t_d1_a}\n".encode("utf-8"))
+
+        # Multiple failures on Day 1: streak stays 1, per-day skip without RETRY preserved
+        for idx, ts in enumerate((t_d1_a, t_d1_b, t_d1_c)):
+            if idx > 0:
+                res_skip, out_skip = self._run_plan(["foo"], now=ts, retry="")
+                self.assertEqual(res_skip.returncode, 0, res_skip.stderr)
+                self.assertEqual(json.loads(out_skip["need"]), [])
+            res, out = self._run_plan(["foo"], now=ts, retry="1" if idx > 0 else "")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual([x["base"] for x in json.loads(out["need"])], ["foo"])
+            res = self._run_publish({
+                "NEED": out["need"],
+                "NEED_PKGS": out["need_pkgs"],
+                "OUTDATED": out["outdated"],
+                "NOW": str(ts),
+            })
+            self.assertEqual(res.returncode, 0, res.stderr)
+            st = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+            self.assertIn("# timeout foo 1 0 0\n", st)
+            self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["foo"])
+
+        # Two failures on Day 2: streak becomes 2 and stays 2 (not 3)
+        for idx, ts in enumerate((t_d2_a, t_d2_b)):
+            res, out = self._run_plan(["foo"], now=ts, retry="1" if idx > 0 else "")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            res = self._run_publish({
+                "NEED": out["need"],
+                "NEED_PKGS": out["need_pkgs"],
+                "OUTDATED": out["outdated"],
+                "NOW": str(ts),
+            })
+            self.assertEqual(res.returncode, 0, res.stderr)
+            st = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+            self.assertIn("# timeout foo 2 0 0\n", st)
+            self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["foo"])
+
+        # Gap day (2026-12-03 skipped), failure on Day 4 (2026-12-04) resets consecutive streak to 1
+        res, out = self._run_plan(["foo"], now=t_d4)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res = self._run_publish({
+            "NEED": out["need"],
+            "NEED_PKGS": out["need_pkgs"],
+            "OUTDATED": out["outdated"],
+            "NOW": str(t_d4),
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        st = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn("# timeout foo 1 0 0\n", st)
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["foo"])
+
+    def test_success_resets_timeout_counter_and_rounds(self):
+        t0 = utc_epoch(2026, 12, 1, 3)
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([{"name": "foo", "ver": "2.0-1"}]))
+        (self.arch_dir / "extra.db").write_bytes(make_db_tar([{"name": "other", "ver": "1.0-1"}]))
+        # Start in 3-week timeout (round 2) whose deadline has just expired
+        self._put_signed_asset(
+            "state.txt",
+            f"# generated {t0}\n# timeout foo 0 2 {t0}\nfoo 2.0-1 failed 2026-11-10\n".encode("utf-8"),
+        )
+
+        # Build succeeds after 3-week timeout
+        res, out = self._run_plan(["foo"], now=t0)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual([x["base"] for x in json.loads(out["need"])], ["foo"])
+        pkg_dir = self.work_dir / "pkgs" / "pkg-foo"
+        pkg_dir.mkdir(parents=True)
+        (pkg_dir / "foo-2.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("foo", "foo", "2.0-1.0"))
+        res = self._run_publish({
+            "NEED": out["need"],
+            "NEED_PKGS": out["need_pkgs"],
+            "OUTDATED": out["outdated"],
+            "NOW": str(t0),
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["foo"])
+        st_ok = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn("foo 2.0-1 ok\n", st_ok)
+        self.assertNotIn("# timeout foo", st_ok)
+        self.assertNotIn("foo 2.0-1 failed", st_ok)
+
+        # Later Arch bumps to 3.0-1 and fails 3 consecutive days: timeout must be 1 week (rounds reset to 1)
+        self._clear_pkgs_dir()
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([{"name": "foo", "ver": "3.0-1"}]))
+        days = [utc_epoch(2026, 12, 2, 3), utc_epoch(2026, 12, 3, 3), utc_epoch(2026, 12, 4, 3)]
+        for ts in days:
+            res, out = self._run_plan(["foo"], now=ts)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            res = self._run_publish({
+                "NEED": out["need"],
+                "NEED_PKGS": out["need_pkgs"],
+                "OUTDATED": out["outdated"],
+                "NOW": str(ts),
+            })
+            self.assertEqual(res.returncode, 0, res.stderr)
+        st_new = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn(f"# timeout foo 0 1 {days[2] + SEVEN_DAYS}\n", st_new)
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), [])
+
+    def test_old_state_compatibility_and_malformed_timeout_lines_fail_closed(self):
+        t_day2 = utc_epoch(2026, 12, 2, 4)
+        t_day3 = utc_epoch(2026, 12, 3, 4)
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([
+            {"name": "foo", "ver": "2.0-1"},
+            {"name": "legacy3", "ver": "1.0-1"},
+        ]))
+        (self.arch_dir / "extra.db").write_bytes(make_db_tar([{"name": "other", "ver": "1.0-1"}]))
+
+        # Old state.txt (no # timeout lines; includes 4-col failed and legacy 3-col failed without date)
+        old_state = (
+            f"# generated {t_day2}\n"
+            f"foo 2.0-1 failed 2026-12-01\n"
+            f"legacy3 1.0-1 failed\n"
+        )
+        self._put_signed_asset("state.txt", old_state.encode("utf-8"))
+
+        # Day 2: foo increments legacy streak 1 -> 2; legacy3 starts streak 1
+        res, out = self._run_plan(["foo", "legacy3"], now=t_day2)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sorted(x["base"] for x in json.loads(out["need"])), ["foo", "legacy3"])
+        res = self._run_publish({
+            "NEED": out["need"],
+            "NEED_PKGS": out["need_pkgs"],
+            "OUTDATED": out["outdated"],
+            "NOW": str(t_day2),
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        st2 = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn("# timeout foo 2 0 0\n", st2)
+        self.assertIn("# timeout legacy3 1 0 0\n", st2)
+
+        # Day 3: foo reaches 3 consecutive days -> 1-week timeout; legacy3 reaches streak 2
+        res, out = self._run_plan(["foo", "legacy3"], now=t_day3)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res = self._run_publish({
+            "NEED": out["need"],
+            "NEED_PKGS": out["need_pkgs"],
+            "OUTDATED": out["outdated"],
+            "NOW": str(t_day3),
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        st3 = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn(f"# timeout foo 0 1 {t_day3 + SEVEN_DAYS}\n", st3)
+        self.assertIn("# timeout legacy3 2 0 0\n", st3)
+
+        # Malformed timeout / failed lines fail closed in plan.sh, publish.sh, and local parse_state
+        mod = load_local_module()
+        self.assertEqual(mod.parse_state(old_state, t_day2), {"generated": t_day2, "outdated": {}, "timeouts": {}})
+        malformed_states = [
+            ("bare_timeout", f"# generated {t_day3}\n# timeout\n"),
+            ("missing_field", f"# generated {t_day3}\n# timeout foo 1 0\n"),
+            ("extra_field", f"# generated {t_day3}\n# timeout foo 1 0 0 99\n"),
+            ("negative_val", f"# generated {t_day3}\n# timeout foo -1 0 0\n"),
+            ("non_numeric", f"# generated {t_day3}\n# timeout foo x 0 0\n"),
+            ("unsafe_base", f"# generated {t_day3}\n# timeout bad;pkg 1 0 0\n"),
+            ("dup_timeout", f"# generated {t_day3}\n# timeout foo 1 0 0\n# timeout foo 2 0 0\n"),
+            ("bad_failed_date", f"# generated {t_day3}\nfoo 2.0-1 failed not-a-date\n"),
+        ]
+        for label, bad_text in malformed_states:
+            res_p, out_p = self._run_plan(["foo"], now=t_day3, state_text=bad_text)
+            self.assertNotEqual(res_p.returncode, 0, f"plan.sh must fail closed on {label}")
+            self.assertEqual(out_p, {}, label)
+
+            self._put_signed_asset("state.txt", bad_text.encode("utf-8"))
+            res_pub = self._run_publish({"PRUNE": "1", "STALE": "[]", "DROP": "[]", "NOW": str(t_day3)})
+            self.assertNotEqual(res_pub.returncode, 0, f"publish.sh must fail closed on {label}")
+
+            self.assertIsNone(mod.parse_state(bad_text, t_day3), f"parse_state must fail safe on {label}")
+
+        # Unsigned state.txt with # timeout line must fail closed in publish.sh
+        (self.rel_dir / "state.txt").write_text(f"# timeout foo 0 1 {t_day3 + SEVEN_DAYS}\nfoo 2.0-1 failed 2026-12-03\n", encoding="utf-8")
+        if (self.rel_dir / "state.txt.sig").exists():
+            (self.rel_dir / "state.txt.sig").unlink()
+        res_unsigned = self._run_publish({"PRUNE": "1", "STALE": "[]", "DROP": "[]", "NOW": str(t_day3)})
+        self.assertNotEqual(res_unsigned.returncode, 0, "unsigned state.txt with # timeout must fail closed")
+
+    def test_publish_never_uploads_package_in_timeout_and_cleans_lingering_ok_or_drop(self):
+        t0 = utc_epoch(2026, 12, 3, 5)
+        until = t0 + SEVEN_DAYS
+        entries = [
+            {"name": "badpkg", "base": "badpkg", "ver": "1.0-1.0", "filename": "badpkg-1.0-1.0-x86_64.pkg.tar.zst"},
+        ]
+        self._put_signed_asset("arch-v3.db", make_db_tar(entries))
+        self._put_signed_asset("arch-v3.files", make_db_tar(entries, include_files=True))
+        self._put_signed_asset("badpkg-1.0-1.0-x86_64.pkg.tar.zst", make_pkg_tar("badpkg", "badpkg", "1.0-1.0"))
+        # Defensive case: badpkg is in active timeout AND still has a lingering ok entry
+        self._put_signed_asset(
+            "state.txt",
+            f"# generated {t0}\n# timeout badpkg 0 1 {until}\nbadpkg 1.0-1 ok\nbadpkg 2.0-1 failed 2026-12-03\n".encode("utf-8"),
+        )
+
+        # plan.sh must NOT build badpkg and MUST mark lingering ok stale
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([
+            {"name": "badpkg", "ver": "1.0-1"},
+            {"name": "goodpkg", "ver": "1.0-1"},
+        ]))
+        (self.arch_dir / "extra.db").write_bytes(make_db_tar([{"name": "other", "ver": "1.0-1"}]))
+        res_p, out_p = self._run_plan(["badpkg", "goodpkg"], now=t0, retry="1")
+        self.assertEqual(res_p.returncode, 0, res_p.stderr)
+        self.assertEqual([x["base"] for x in json.loads(out_p["need"])], ["goodpkg"])
+        self.assertEqual(json.loads(out_p["stale"]), ["badpkg"])
+
+        # Even if publish.sh is invoked directly with valid artifacts for timed-out badpkg + goodpkg,
+        # badpkg must NEVER be uploaded and its lingering ok/db entry must be removed.
+        bad_dir = self.work_dir / "pkgs" / "pkg-badpkg"
+        bad_dir.mkdir(parents=True)
+        (bad_dir / "badpkg-2.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("badpkg", "badpkg", "2.0-1.0"))
+        good_dir = self.work_dir / "pkgs" / "pkg-goodpkg"
+        good_dir.mkdir(parents=True)
+        (good_dir / "goodpkg-1.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("goodpkg", "goodpkg", "1.0-1.0"))
+
+        self.gh_log.write_text("", encoding="utf-8")
+        res = self._run_publish({
+            "NEED": '[{"base":"badpkg","ver":"2.0-1","tag":"2.0-1"},{"base":"goodpkg","ver":"1.0-1","tag":"1.0-1"}]',
+            "NEED_PKGS": '{"badpkg":{"badpkg":"2.0-1"},"goodpkg":{"goodpkg":"1.0-1"}}',
+            "NOW": str(t0 + 10),
+            "GRACE_SECONDS": "0",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ERROR:", res.stderr)
+        self.assertFalse((self.rel_dir / "badpkg-2.0-1.0-x86_64.pkg.tar.zst").exists())
+        self.assertFalse((self.rel_dir / "badpkg-2.0-1.0-x86_64.pkg.tar.zst.sig").exists())
+        self.assertFalse((self.rel_dir / "badpkg-1.0-1.0-x86_64.pkg.tar.zst").exists())
+        self.assertTrue((self.rel_dir / "goodpkg-1.0-1.0-x86_64.pkg.tar.zst").is_file())
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["goodpkg"])
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.files").read_bytes()), ["goodpkg"])
+        st = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn(f"# timeout badpkg 0 1 {until}\n", st)
+        self.assertNotIn("badpkg 1.0-1 ok", st)
+        self.assertNotIn("badpkg 2.0-1 ok", st)
+        self.assertIn("goodpkg 1.0-1 ok\n", st)
+
+        # Dropping timed-out pkgbase from packages.txt cleans its # timeout and failed entries
+        res_p2, out_p2 = self._run_plan(["goodpkg"], now=t0 + 20)
+        self.assertEqual(res_p2.returncode, 0, res_p2.stderr)
+        self.assertEqual(json.loads(out_p2["drop"]), ["badpkg"])
+        res_drop = self._run_publish({
+            "PRUNE": "1",
+            "STALE": out_p2["stale"],
+            "DROP": out_p2["drop"],
+            "OUTDATED": out_p2["outdated"],
+            "NOW": str(t0 + 20),
+        })
+        self.assertEqual(res_drop.returncode, 0, res_drop.stderr)
+        st_after_drop = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertNotIn("badpkg", st_after_drop)
+
+    def test_local_redirect_during_timeout_absent_from_db_and_state_guard(self):
+        mod = load_local_module()
+        cache_dir = self.root / "local_cache"
+        sync_dir = self.root / "local_sync"
+        cache_dir.mkdir()
+        sync_dir.mkdir()
+        mod.CACHE = cache_dir
+        mod.SYNC = sync_dir
+
+        for repo in mod.CACHYOS_REPOS:
+            (sync_dir / f"{repo}.db").write_bytes(make_db_tar([{"name": f"only-{repo}", "ver": "1.0-1"}]))
+
+        t0 = utc_epoch(2026, 12, 3, 6)
+        until = t0 + SEVEN_DAYS
+        remote = {
+            mod.ARCH.format("core"): make_db_tar([{"name": "good", "ver": "1.0-1"}]),
+            mod.ARCH.format("extra"): make_db_tar([
+                {"name": "lilv", "base": "lilv", "ver": "2.0-1"},
+                {"name": "exact-to", "base": "exact-to", "ver": "1.0-1"},
+            ]),
+        }
+
+        def set_signed(name, data):
+            remote[mod.GH + name] = data
+            remote[mod.GH + name + ".sig"] = mock_sig(data)
+
+        def fake_fetch(url, cache=None):
+            val = remote[url]
+            if cache:
+                (cache_dir / cache).write_bytes(val)
+            return val
+
+        # 1. Normal timeout: lilv is absent from arch-v3.db and arch-v3.files; good is present
+        v3_without_lilv = [{"name": "good", "ver": "1.0-1.0", "filename": "good-1.0-1.0-x86_64.pkg.tar.zst"}]
+        set_signed("arch-v3.db", make_db_tar(v3_without_lilv))
+        set_signed("arch-v3.files", make_db_tar(v3_without_lilv, include_files=True))
+        set_signed(
+            "state.txt",
+            f"# generated {t0}\n# timeout lilv 0 1 {until}\ngood 1.0-1 ok\nlilv 2.0-1 failed 2026-12-03\n".encode("utf-8"),
+        )
+
+        with mock.patch.object(mod, "fetch", side_effect=fake_fetch), \
+             mock.patch.object(mod, "verify", side_effect=lambda d, s: s == mock_sig(d)), \
+             mock.patch.object(mod, "log", lambda _msg: None), \
+             mock.patch.object(mod.time, "time", return_value=t0):
+            st, _, body = send_http_request(mod, "GET", "/arch-v3.db")
+            self.assertEqual(st, 200)
+            self.assertEqual(db_pkg_names(body), ["good"])
+
+            st, _, fbody = send_http_request(mod, "GET", "/arch-v3.files")
+            self.assertEqual(st, 200)
+            self.assertEqual(db_pkg_names(fbody), ["good"])
+
+            st, _, _ = send_http_request(mod, "GET", "/lilv-1.0-1.0-x86_64.pkg.tar.zst")
+            self.assertEqual(st, 404)
+            st, _, _ = send_http_request(mod, "GET", "/lilv-1.0-1.0-x86_64.pkg.tar.zst.sig")
+            self.assertEqual(st, 404)
+            st, hdrs, _ = send_http_request(mod, "GET", "/good-1.0-1.0-x86_64.pkg.tar.zst")
+            self.assertEqual(st, 302)
+            self.assertEqual(hdrs["location"], mod.GH + "good-1.0-1.0-x86_64.pkg.tar.zst")
+
+            # 2. Empty upstream db (e.g. sole package entered timeout) handled cleanly
+            set_signed("arch-v3.db", make_db_tar([]))
+            set_signed("arch-v3.files", make_db_tar([], include_files=True))
+            st, _, ebody = send_http_request(mod, "GET", "/arch-v3.db")
+            self.assertEqual(st, 200)
+            self.assertEqual(db_pkg_names(ebody), [])
+            st, _, efbody = send_http_request(mod, "GET", "/arch-v3.files")
+            self.assertEqual(st, 200)
+            self.assertEqual(db_pkg_names(efbody), [])
+
+            # 3. Defense-in-depth: even if a timed-out pkgbase still appears in arch-v3.db,
+            # signed state.txt omits it until timeout expires (then allows exact rebuild again)
+            v3_with_timed_out = [
+                {"name": "good", "ver": "1.0-1.0", "filename": "good-1.0-1.0-x86_64.pkg.tar.zst"},
+                {"name": "lilv", "ver": "1.0-1.0", "filename": "lilv-1.0-1.0-x86_64.pkg.tar.zst"},
+                {"name": "exact-to", "ver": "1.0-1.0", "filename": "exact-to-1.0-1.0-x86_64.pkg.tar.zst"},
+            ]
+            set_signed("arch-v3.db", make_db_tar(v3_with_timed_out))
+            set_signed(
+                "state.txt",
+                (
+                    f"# generated {until - 1}\n"
+                    f"# timeout lilv 0 1 {until}\n"
+                    f"# timeout exact-to 0 1 {until}\n"
+                    f"good 1.0-1 ok\n"
+                    f"lilv 1.0-1 ok {t0}\n"
+                    f"exact-to 1.0-1 ok\n"
+                ).encode("utf-8"),
+            )
+            self.assertEqual(db_pkg_names(mod.build("db", now=until - 1)), ["good"])
+
+            set_signed(
+                "state.txt",
+                (
+                    f"# generated {until}\n"
+                    f"# timeout exact-to 0 1 {until}\n"
+                    f"good 1.0-1 ok\n"
+                    f"exact-to 1.0-1 ok\n"
+                ).encode("utf-8"),
+            )
+            self.assertEqual(db_pkg_names(mod.build("db", now=until)), ["exact-to", "good"])
+
+    def test_readme_documents_failure_timeout_policy(self):
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("3 consecutive", readme)
+        self.assertIn("1 week", readme)
+        self.assertIn("3 weeks", readme)
+        self.assertIn("reset", readme.lower())
 
 
 if __name__ == "__main__":
