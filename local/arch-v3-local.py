@@ -37,6 +37,11 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+try:
+    import compression.zstd as _stdlib_zstd  # Python 3.14+ (PEP 784)
+except ImportError:
+    _stdlib_zstd = None
+
 REPO = "arch-v3"
 GH = "https://github.com/Teynz/arch-v3-repo/releases/download/repo/"
 ARCH = "https://geo.mirror.pkgbuild.com/{0}/os/x86_64/{0}.db"   # Arch's CDN (Arch dbs are unsigned)
@@ -48,6 +53,8 @@ CACHE = Path(os.environ["CACHE_DIRECTORY"]) if os.environ.get("CACHE_DIRECTORY")
 TIMEOUT = 30
 MAX_DOWNLOAD = 64 << 20        # compressed
 MAX_UNPACKED = 128 << 20       # decompressed db contents (well under MemoryMax=1G)
+MAX_TAR_BYTES = MAX_UNPACKED + (64 << 20)   # cap decompressed tar stream in zstd(1) fallback
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 MAX_LAG = 7 * 86400            # 7-day maximum lag behind official Arch
 MAX_FUTURE_SKEW = 300          # 5-minute clock skew tolerance on signed timestamps
 SERVED_TTL = 24 * 3600         # keep redirect allow-list entries for 24 h
@@ -80,6 +87,18 @@ for _h in (urllib.request.HTTPSHandler(context=ssl.create_default_context()), Ht
     _opener.add_handler(_h)
 
 
+def _parse_http_date(val):
+    if not val:
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if dt is None or dt.tzinfo is None:
+        return None
+    return dt.timestamp()
+
+
 def fetch(url, cache=None):
     """GET an https URL (size-limited). cache: file name in CACHE, revalidated with If-Modified-Since."""
     assert url.startswith("https://")
@@ -98,11 +117,14 @@ def fetch(url, cache=None):
     if len(data) > MAX_DOWNLOAD:
         raise ValueError(f"{url}: larger than {MAX_DOWNLOAD} bytes")
     if cpath:
-        tmp = cpath.with_name(f".{cache}.{os.getpid()}")
-        tmp.write_bytes(data)
-        mtime = email.utils.parsedate_to_datetime(lm).timestamp() if lm else time.time()
-        os.utime(tmp, (mtime, mtime))
-        os.replace(tmp, cpath)
+        mtime = _parse_http_date(lm)
+        if mtime is not None:
+            tmp = cpath.with_name(f".{cache}.{os.getpid()}")
+            tmp.write_bytes(data)
+            os.utime(tmp, (mtime, mtime))
+            os.replace(tmp, cpath)
+        else:
+            cpath.unlink(missing_ok=True)
     return data
 
 
@@ -135,10 +157,59 @@ def verify(data, sig):
     return r.returncode == 0 and _validsig_matches(r.stdout, FPR)
 
 
+def _decompress_zstd(data):
+    """Fallback zstd decompression via zstd(1) when stdlib tarfile lacks zstd (Python < 3.14)."""
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d, "db.zst")
+        src.write_bytes(data)
+        proc = subprocess.Popen(
+            ["zstd", "-d", "-q", "-c", "--", str(src)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={"PATH": "/usr/bin:/bin", "HOME": d},
+        )
+        chunks = []
+        total = 0
+        deadline = time.monotonic() + TIMEOUT
+        try:
+            assert proc.stdout is not None and proc.stderr is not None
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_TAR_BYTES:
+                    raise ValueError("db too large")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("zstd decompression timed out")
+                chunks.append(chunk)
+            err = proc.stderr.read(4096)
+            rc = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+        if rc != 0:
+            raise tarfile.ReadError(f"zstd failed ({rc}): {err.decode('utf-8', 'replace').strip()}")
+        return b"".join(chunks)
+
+
 def read_db(data):
     """pacman db/files tarball -> {dirname: {"desc": {field: [values]}, "members": [(TarInfo, bytes|None)]}}"""
     out, total = {}, 0
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as t:
+    try:
+        cm = tarfile.open(fileobj=io.BytesIO(data), mode="r:*")
+    except tarfile.ReadError:
+        if (_stdlib_zstd is not None and "zst" in tarfile.TarFile.OPEN_METH) or not data.startswith(ZSTD_MAGIC):
+            raise
+        cm = tarfile.open(fileobj=io.BytesIO(_decompress_zstd(data)), mode="r:")
+    with cm as t:
         for m in t:
             mm = MEMBER_RE.fullmatch(m.name)
             if not mm or not (m.isdir() or m.isfile()) or (m.isdir() != (mm.group(2) is None)):
@@ -166,6 +237,16 @@ def field(entry, key):
     return v[0] if v else None
 
 
+def _entries_from_bytes(data):
+    e = {}
+    for entry in read_db(data).values():
+        name = field(entry, "NAME")
+        ver = field(entry, "VERSION")
+        if name and ver:
+            e[name] = (ver, field(entry, "BASE") or name)
+    return e
+
+
 def db_entries(path):
     """{pkgname: (version, pkgbase)} of a db file; parsed result cached in CACHE per (path, size, mtime)."""
     st = path.stat()
@@ -177,16 +258,12 @@ def db_entries(path):
             return {k: (v[0], v[1]) for k, v in c["e"].items()}
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         pass
-    e = {}
-    for entry in read_db(path.read_bytes()).values():
-        name = field(entry, "NAME")
-        ver = field(entry, "VERSION")
-        if name and ver:
-            e[name] = [ver, field(entry, "BASE") or name]
+    parsed = _entries_from_bytes(path.read_bytes())
+    e = {k: [v[0], v[1]] for k, v in parsed.items()}
     tmp = cfile.with_name(f".{cfile.name}.{os.getpid()}")
     tmp.write_text(json.dumps({"key": key, "e": e}))
     os.replace(tmp, cfile)
-    return {k: (v[0], v[1]) for k, v in e.items()}
+    return parsed
 
 
 def local_db(name):
@@ -377,15 +454,16 @@ def keep_set(v3db, now=None):
     arch_base = {}
     arch_base_names = {}
     for r in ("core", "extra"):
-        fetch(ARCH.format(r), cache=f"arch-{r}.db")
-        entries = db_entries(_cache_dir() / f"arch-{r}.db")
+        raw = fetch(ARCH.format(r), cache=f"arch-{r}.db")
+        cpath = _cache_dir() / f"arch-{r}.db"
+        entries = db_entries(cpath) if cpath.is_file() else _entries_from_bytes(raw)
         if not entries:
             raise ValueError(f"empty Arch {r}.db")
         for name, (ver, base) in entries.items():
             if name not in arch_ver:
                 arch_ver[name] = ver
                 arch_base[name] = base
-            arch_base_names.setdefault(base, set()).add(name)
+                arch_base_names.setdefault(base, set()).add(name)
 
     local = {**local_db("core"), **local_db("extra")}   # what pacman synced last time
 
@@ -421,6 +499,9 @@ def keep_set(v3db, now=None):
             continue
         # Rule 1: CachyOS always wins; any subpackage in any CachyOS repo drops the whole pkgbase.
         if (set(names) | arch_base_names.get(base, set())) & cachy:
+            continue
+        # Pkgbase-atomic: arch-v3 must provide the exact subpackage set Arch ships for this base.
+        if base not in arch_base_names or len(names) != len(set(names)) or set(names) != arch_base_names[base]:
             continue
 
         all_exact = True

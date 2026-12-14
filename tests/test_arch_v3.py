@@ -3,6 +3,7 @@
 Runnable offline with no external dependencies, network, systemd, or /etc access:
     python3 -I -m unittest
 """
+import email.utils
 import hashlib
 import importlib.util
 import io
@@ -17,6 +18,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -25,6 +27,7 @@ LOCAL_PY = REPO_ROOT / "local" / "arch-v3-local.py"
 PLAN_SH = REPO_ROOT / "plan.sh"
 BUILD_SH = REPO_ROOT / "build.sh"
 PUBLISH_SH = REPO_ROOT / "publish.sh"
+UPDATE_LIST_SH = REPO_ROOT / "update-list.sh"
 BUILDOPTS_CONF = REPO_ROOT / "buildopts.conf"
 SEVEN_DAYS = 7 * 86400
 MOCK_FPR = "961B79D8618A4C989D5296C9991A2D2746959E13"
@@ -38,10 +41,31 @@ def load_local_module():
     return mod
 
 
-def make_db_tar(entries, include_files=False):
-    """Build a .tar.gz pacman db/files tarball in memory."""
+def zstd_wrap_raw(raw_bytes):
+    """Wrap raw bytes in a minimal RFC 8878 zstd frame using Raw_Block(s)."""
+    out = bytearray(b"\x28\xb5\x2f\xfd\x00\x40")
+    if not raw_bytes:
+        out.extend((1).to_bytes(3, "little"))
+        return bytes(out)
+    step = 65536
+    for off in range(0, len(raw_bytes), step):
+        chunk = raw_bytes[off:off + step]
+        last = 1 if off + step >= len(raw_bytes) else 0
+        out.extend(((len(chunk) << 3) | last).to_bytes(3, "little"))
+        out.extend(chunk)
+    return bytes(out)
+
+
+def make_db_tar(entries, include_files=False, compress="gz"):
+    """Build a .tar.gz or .tar.zst pacman db/files tarball in memory."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+    if compress == "gz":
+        mode = "w:gz"
+    elif compress == "zst":
+        mode = "w:"
+    else:
+        raise ValueError(f"unsupported compress={compress!r}")
+    with tarfile.open(fileobj=buf, mode=mode) as t:
         for ent in entries:
             name = ent["name"]
             ver = ent["ver"]
@@ -73,7 +97,8 @@ def make_db_tar(entries, include_files=False):
                 ffi.size = len(files_bytes)
                 ffi.mode = 0o644
                 t.addfile(ffi, io.BytesIO(files_bytes))
-    return buf.getvalue()
+    raw = buf.getvalue()
+    return zstd_wrap_raw(raw) if compress == "zst" else raw
 
 
 def make_pkg_tar(pkgname, pkgbase, pkgver, buildenv=("!distcc", "color", "!ccache", "check", "!sign")):
@@ -596,6 +621,72 @@ Path(pkg_name).write_bytes(buf.getvalue())
 '''
 
 
+UPDATE_PACMAN_SHIM_CODE = r'''
+import json, os, sys
+from pathlib import Path
+
+cfg = json.loads(Path(os.environ["MOCK_PACMAN_CFG"]).read_text(encoding="utf-8"))
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "--dbpath":
+    args = args[2:]
+
+fail_on = cfg.get("fail_on")
+if args[:1] == ["-Sl"]:
+    repos = args[1:]
+    for r in repos:
+        for pn, pv in cfg["repos"].get(r, []):
+            print(f"{r} {pn} {pv}")
+    if fail_on == "Sl_cachy" and any(r.startswith("cachyos") for r in repos):
+        sys.exit(1)
+    if fail_on == "Sl_arch" and any(r in ("core", "extra") for r in repos):
+        sys.exit(1)
+    sys.exit(0)
+if args == ["-Q"]:
+    for pn, pv in cfg["installed"].items():
+        print(f"{pn} {pv}")
+    sys.exit(1 if fail_on == "Q" else 0)
+if len(args) == 2 and args[0] == "-Q":
+    pn = args[1]
+    if pn not in cfg["installed"]:
+        sys.exit(1)
+    print(f"{pn} {cfg['installed'][pn]}")
+    sys.exit(0)
+if args == ["-Qq"]:
+    for pn in cfg["installed"]:
+        print(pn)
+    sys.exit(1 if fail_on == "Qq" else 0)
+if args[:1] == ["-Ql"]:
+    if fail_on == "Ql_badline":
+        print("malformed-line-no-space")
+        sys.exit(0)
+    for pn in args[1:]:
+        for fp in cfg["files"].get(pn, []):
+            print(f"{pn} {fp}")
+    sys.exit(1 if fail_on == "Ql" else 0)
+sys.stderr.write(f"unexpected pacman args: {args!r}\n")
+sys.exit(2)
+'''
+
+UPDATE_GIT_SHIM_CODE = r'''
+import sys
+
+args = sys.argv[1:]
+if args[:2] == ["diff", "--quiet"]:
+    sys.exit(1)
+if args[:2] == ["rev-parse", "--abbrev-ref"]:
+    print("test-branch")
+    sys.exit(0)
+sys.exit(0)
+'''
+
+VERCMP_SHIM_CODE = r'''
+import sys
+
+a, b = sys.argv[1], sys.argv[2]
+print(0 if a == b else (-1 if a < b else 1))
+'''
+
+
 class TestVersionComparison(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -919,6 +1010,37 @@ class TestLocalRoutingAndBoundaries(_LocalFilterBase):
         ]))
         # Whole pkgbase 'foo' rejected because systemd's Arch %BASE% != 'foo'
         self.assertEqual(db_pkg_names(self.mod.build("db", now=1_700_000_000)), [])
+
+    def test_incomplete_or_duplicate_split_pkgbase_rejected(self):
+        t0 = 1_700_000_000
+        self.set_cachy_dbs()
+        self.set_arch_dbs(
+            core_entries=[
+                {"name": "ok-split", "base": "ok-split", "ver": "1.0-1"},
+                {"name": "ok-split-libs", "base": "ok-split", "ver": "1.0-1"},
+            ],
+            extra_entries=[
+                {"name": "partial-exact", "base": "partial-exact", "ver": "1.0-1"},
+                {"name": "partial-exact-libs", "base": "partial-exact", "ver": "1.0-1"},
+                {"name": "partial-lag", "base": "partial-lag", "ver": "2.0-1"},
+                {"name": "partial-lag-libs", "base": "partial-lag", "ver": "2.0-1"},
+                {"name": "dup-pkg", "base": "dup-pkg", "ver": "1.0-1"},
+            ],
+        )
+        self.set_remote_signed("arch-v3.db", make_db_tar([
+            {"name": "ok-split", "base": "ok-split", "ver": "1.0-1.0"},
+            {"name": "ok-split-libs", "base": "ok-split", "ver": "1.0-1.0"},
+            {"name": "partial-exact", "base": "partial-exact", "ver": "1.0-1.0"},
+            {"name": "partial-lag", "base": "partial-lag", "ver": "1.0-1.0"},
+            {"name": "dup-pkg", "base": "dup-pkg", "ver": "1.0-1.0"},
+            {"name": "dup-pkg", "base": "dup-pkg", "ver": "1.0-1.1"},
+        ]))
+        self.set_remote_signed(
+            "state.txt",
+            f"# generated {t0}\npartial-lag 1.0-1 ok {t0}\n".encode("utf-8"),
+        )
+        # Only complete split pkgbase kept; missing subpackage (exact or lagged) and duplicate %NAME% dropped.
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["ok-split", "ok-split-libs"])
 
     def test_http_handler_routing_redirect_head_and_error_preserves_served(self):
         t0 = 1_700_000_000
@@ -2335,6 +2457,355 @@ class TestLocalConcurrencyAndUnitConfig(unittest.TestCase):
                     self.assertEqual(mod._load_served_map(1_700_000_000), {})
                 self.assertEqual(len(logged), 1)
                 self.assertIn("PermissionError", logged[0])
+
+
+class TestLocalFetchCacheAndZstd(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_local_module()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.cache_dir = root / "cache"
+        self.sync_dir = root / "sync"
+        self.cache_dir.mkdir()
+        self.sync_dir.mkdir()
+        self.mod.CACHE = self.cache_dir
+        self.mod.SYNC = self.sync_dir
+
+    @staticmethod
+    def _fake_resp(body, headers=None):
+        class FakeResp:
+            def __init__(self, data, hdrs):
+                self._bio = io.BytesIO(data)
+                self.headers = dict(hdrs or {})
+
+            def read(self, n=-1):
+                return self._bio.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        return FakeResp(body, headers)
+
+    def test_fetch_skips_cache_write_without_valid_last_modified(self):
+        url = "https://example.invalid/core.db"
+        cpath = self.cache_dir / "arch-core.db"
+        lm_str = "Sun, 06 Nov 1994 08:49:37 GMT"
+        lm_ts = email.utils.parsedate_to_datetime(lm_str).timestamp()
+
+        # 1. Missing, malformed, or timezone-less Last-Modified must not write cache
+        for hdrs in ({}, {"Last-Modified": "not-a-date"}, {"Last-Modified": "Sun Nov  6 08:49:37 1994"}):
+            with mock.patch.object(self.mod._opener, "open", return_value=self._fake_resp(b"payload-nocache", hdrs)):
+                got = self.mod.fetch(url, cache="arch-core.db")
+            self.assertEqual(got, b"payload-nocache")
+            self.assertFalse(cpath.exists(), f"cache should not be written for headers={hdrs!r}")
+            self.assertEqual(list(self.cache_dir.iterdir()), [])
+
+        # 2. Valid Last-Modified writes cache with exact Last-Modified mtime
+        with mock.patch.object(
+            self.mod._opener, "open", return_value=self._fake_resp(b"payload-cached", {"Last-Modified": lm_str}),
+        ):
+            got = self.mod.fetch(url, cache="arch-core.db")
+        self.assertEqual(got, b"payload-cached")
+        self.assertTrue(cpath.is_file())
+        self.assertEqual(cpath.read_bytes(), b"payload-cached")
+        self.assertEqual(int(cpath.stat().st_mtime), int(lm_ts))
+
+        # 3. Subsequent request sends If-Modified-Since and returns cached bytes on 304
+        seen_ims = []
+
+        def open_304(req, timeout=None):
+            seen_ims.append({k.lower(): v for k, v in req.header_items()}.get("if-modified-since"))
+            raise urllib.error.HTTPError(url, 304, "Not Modified", {}, None)
+
+        with mock.patch.object(self.mod._opener, "open", side_effect=open_304):
+            self.assertEqual(self.mod.fetch(url, cache="arch-core.db"), b"payload-cached")
+        self.assertEqual(seen_ims, [lm_str])
+
+        # 4. Subsequent 200 without Last-Modified removes stale cache and returns fresh data
+        with mock.patch.object(self.mod._opener, "open", return_value=self._fake_resp(b"payload-fresh", {})):
+            self.assertEqual(self.mod.fetch(url, cache="arch-core.db"), b"payload-fresh")
+        self.assertFalse(cpath.exists())
+
+        # 5. keep_set() works cleanly when Arch CDN omits Last-Modified (never reads stale cache)
+        for repo in self.mod.CACHYOS_REPOS:
+            (self.sync_dir / f"{repo}.db").write_bytes(make_db_tar([{"name": f"only-{repo}", "ver": "1.0-1"}]))
+        v3db = self.mod.read_db(make_db_tar([{"name": "demo", "ver": "1.0-1.0"}]))
+        arch_core_v1 = make_db_tar([{"name": "demo", "ver": "1.0-1"}])
+        arch_core_v2 = make_db_tar([{"name": "demo", "ver": "2.0-1"}])
+        arch_extra = make_db_tar([{"name": "other", "ver": "1.0-1"}])
+        cur_core = [arch_core_v1]
+
+        def open_arch(req, timeout=None):
+            if req.full_url == self.mod.ARCH.format("core"):
+                return self._fake_resp(cur_core[0], {})
+            if req.full_url == self.mod.ARCH.format("extra"):
+                return self._fake_resp(arch_extra, {})
+            raise urllib.error.URLError("offline")
+
+        with mock.patch.object(self.mod._opener, "open", side_effect=open_arch), \
+             mock.patch.object(self.mod, "log", lambda _msg: None):
+            self.assertEqual(self.mod.keep_set(v3db, now=1_700_000_000), {"demo-1.0-1.0"})
+            self.assertFalse((self.cache_dir / "arch-core.db").exists())
+            self.assertFalse((self.cache_dir / "arch-extra.db").exists())
+            cur_core[0] = arch_core_v2
+            self.assertEqual(self.mod.keep_set(v3db, now=1_700_000_000), set())
+
+    def test_zstd_db_fixture_read_and_build(self):
+        if self.mod._stdlib_zstd is None and shutil.which("zstd", path="/usr/bin:/bin") is None:
+            self.skipTest("neither Python 3.14 compression.zstd nor /usr/bin/zstd available")
+
+        cachy_map = {
+            "cachyos-v3": [{"name": "cachy-pkg", "ver": "1.0-1"}],
+            "cachyos-core-v3": [{"name": "cachy-core-only", "ver": "1.0-1"}],
+            "cachyos-extra-v3": [{"name": "cachy-extra-only", "ver": "1.0-1"}],
+            "cachyos": [{"name": "cachy-base-only", "ver": "1.0-1"}],
+        }
+        for repo, entries in cachy_map.items():
+            (self.sync_dir / f"{repo}.db").write_bytes(make_db_tar(entries, compress="zst"))
+
+        v3_entries = [
+            {"name": "mine", "ver": "1.0-1.0"},
+            {"name": "cachy-pkg", "ver": "1.0-1.0"},
+        ]
+        v3_db_zst = make_db_tar(v3_entries, compress="zst")
+        v3_files_zst = make_db_tar(v3_entries, include_files=True, compress="zst")
+        self.assertTrue(v3_db_zst.startswith(self.mod.ZSTD_MAGIC))
+
+        if self.mod._stdlib_zstd is not None:
+            tar_buf = io.BytesIO()
+            with tarfile.open(fileobj=tar_buf, mode="w:") as t:
+                di = tarfile.TarInfo("mine-1.0-1.0")
+                di.type = tarfile.DIRTYPE
+                t.addfile(di)
+                desc = b"%NAME%\nmine\n\n%VERSION%\n1.0-1.0\n\n"
+                fi = tarfile.TarInfo("mine-1.0-1.0/desc")
+                fi.size = len(desc)
+                t.addfile(fi, io.BytesIO(desc))
+            parsed_comp = self.mod.read_db(self.mod._stdlib_zstd.compress(tar_buf.getvalue()))
+            self.assertEqual(sorted(parsed_comp.keys()), ["mine-1.0-1.0"])
+
+        remote = {
+            self.mod.ARCH.format("core"): make_db_tar([{"name": "mine", "ver": "1.0-1"}]),
+            self.mod.ARCH.format("extra"): make_db_tar([{"name": "cachy-pkg", "ver": "1.0-1"}]),
+            self.mod.GH + "arch-v3.db": v3_db_zst,
+            self.mod.GH + "arch-v3.db.sig": mock_sig(v3_db_zst),
+            self.mod.GH + "arch-v3.files": v3_files_zst,
+            self.mod.GH + "arch-v3.files.sig": mock_sig(v3_files_zst),
+        }
+
+        def fake_fetch(url, cache=None):
+            val = remote[url]
+            if cache:
+                (self.cache_dir / cache).write_bytes(val)
+            return val
+
+        with mock.patch.object(self.mod, "fetch", side_effect=fake_fetch), \
+             mock.patch.object(self.mod, "verify", side_effect=lambda d, s: s == mock_sig(d)), \
+             mock.patch.object(self.mod, "log", lambda _msg: None):
+            self.assertEqual(db_pkg_names(self.mod.build("db", now=1_700_000_000)), ["mine"])
+            self.assertEqual(db_pkg_names(self.mod.build("files", now=1_700_000_000)), ["mine"])
+
+            bad_zst = self.mod.ZSTD_MAGIC + b"\xff\xff\xffcorrupt"
+            with self.assertRaises(tarfile.ReadError):
+                self.mod.read_db(bad_zst)
+            remote[self.mod.GH + "arch-v3.db"] = bad_zst
+            remote[self.mod.GH + "arch-v3.db.sig"] = mock_sig(bad_zst)
+            self.assertEqual(db_pkg_names(self.mod.build("db", now=1_700_000_000)), [])
+
+    def test_zstd_fallback_path_and_bomb_limit(self):
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:") as t:
+            di = tarfile.TarInfo("foo-1.0-1.0")
+            di.type = tarfile.DIRTYPE
+            t.addfile(di)
+            desc = b"%NAME%\nfoo\n\n%VERSION%\n1.0-1.0\n\n"
+            fi = tarfile.TarInfo("foo-1.0-1.0/desc")
+            fi.size = len(desc)
+            t.addfile(fi, io.BytesIO(desc))
+        raw_tar = tar_buf.getvalue()
+        zst_bytes = zstd_wrap_raw(raw_tar)
+        real_tar_open = tarfile.open
+
+        def no_zst_open(*args, **kwargs):
+            if kwargs.get("mode") == "r:*":
+                raise tarfile.ReadError("simulated pre-3.14 tarfile")
+            return real_tar_open(*args, **kwargs)
+
+        class FakeProc:
+            def __init__(self, out_bytes, err_bytes=b"", rc=0):
+                self.stdout = io.BytesIO(out_bytes)
+                self.stderr = io.BytesIO(err_bytes)
+                self._rc = rc
+                self.killed = False
+                self.waited = False
+
+            def wait(self, timeout=None):
+                self.waited = True
+                return self._rc
+
+            def kill(self):
+                self.killed = True
+
+        with mock.patch.object(self.mod, "_stdlib_zstd", None), \
+             mock.patch.object(self.mod.tarfile, "open", side_effect=no_zst_open):
+            if shutil.which("zstd", path="/usr/bin:/bin"):
+                parsed = self.mod.read_db(zst_bytes)
+                self.assertEqual(sorted(parsed.keys()), ["foo-1.0-1.0"])
+                self.assertEqual(self.mod.field(parsed["foo-1.0-1.0"], "NAME"), "foo")
+
+            ok_proc = FakeProc(raw_tar, b"", 0)
+            with mock.patch.object(self.mod.subprocess, "Popen", return_value=ok_proc):
+                parsed = self.mod.read_db(zst_bytes)
+            self.assertEqual(sorted(parsed.keys()), ["foo-1.0-1.0"])
+            self.assertTrue(ok_proc.stdout.closed and ok_proc.stderr.closed)
+
+            err_proc = FakeProc(b"", b"corrupt frame", 1)
+            with mock.patch.object(self.mod.subprocess, "Popen", return_value=err_proc):
+                with self.assertRaises(tarfile.ReadError):
+                    self.mod.read_db(zst_bytes)
+            self.assertTrue(err_proc.stdout.closed and err_proc.stderr.closed)
+
+            bomb_proc = FakeProc(b"A" * 2048, b"", 0)
+            with mock.patch.object(self.mod, "MAX_TAR_BYTES", 1024), \
+                 mock.patch.object(self.mod.subprocess, "Popen", return_value=bomb_proc):
+                with self.assertRaises(ValueError):
+                    self.mod.read_db(zst_bytes)
+            self.assertTrue(bomb_proc.killed)
+            self.assertTrue(bomb_proc.waited)
+            self.assertTrue(bomb_proc.stdout.closed and bomb_proc.stderr.closed)
+
+
+class TestUpdateListFailureHandling(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.work_dir = self.root / "repo"
+        self.bin_dir = self.root / "bin"
+        self.db_dir = self.root / "db"
+        self.sync_dir = self.db_dir / "sync"
+        self.local_dir = self.root / "local"
+        for d in (self.work_dir, self.bin_dir, self.sync_dir, self.local_dir):
+            d.mkdir(parents=True)
+        self.script = self.work_dir / "update-list.sh"
+        shutil.copyfile(UPDATE_LIST_SH, self.script)
+        write_py_shim(self.bin_dir, "pacman", UPDATE_PACMAN_SHIM_CODE)
+        write_py_shim(self.bin_dir, "git", UPDATE_GIT_SHIM_CODE)
+        write_py_shim(self.bin_dir, "vercmp", VERCMP_SHIM_CODE)
+        self.elf_file = self.root / "native.bin"
+        self.elf_file.write_bytes(b"\x7fELF" + b"\x00" * 2048)
+        self.script_file = self.root / "helper.sh"
+        self.script_file.write_bytes(b"#!/bin/sh\necho ok\n")
+        self.cfg_path = self.root / "pacman_cfg.json"
+
+    def _write_local_desc(self, pn, ver, base):
+        d = self.local_dir / f"{pn}-{ver}"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "desc").write_text(f"%NAME%\n{pn}\n\n%VERSION%\n{ver}\n\n%BASE%\n{base}\n", encoding="utf-8")
+
+    def _base_cfg(self):
+        return {
+            "repos": {
+                "cachyos-v3": [["cachy-v3-pkg", "1.0-1"]],
+                "cachyos-core-v3": [["cachy-core-pkg", "1.0-1"]],
+                "cachyos-extra-v3": [["cachy-split-lib", "1.0-1"]],
+                "cachyos": [["cachy-base-pkg", "1.0-1"]],
+                "core": [
+                    ["keep-app", "1.0-1"],
+                    ["script-only", "1.0-1"],
+                    ["excluded-pkg", "1.0-1"],
+                ],
+                "extra": [
+                    ["cachy-split-app", "1.0-1"],
+                    ["cachy-split-lib", "1.0-1"],
+                ],
+            },
+            "installed": {
+                "keep-app": "1.0-1",
+                "script-only": "1.0-1",
+                "excluded-pkg": "1.0-1",
+                "cachy-split-app": "1.0-1",
+            },
+            "files": {
+                "keep-app": [str(self.elf_file)],
+                "script-only": [str(self.script_file)],
+                "excluded-pkg": [str(self.elf_file)],
+                "cachy-split-app": [str(self.elf_file)],
+            },
+        }
+
+    def _write_sync_dbs(self, extra_bytes=None):
+        (self.sync_dir / "core.db").write_bytes(make_db_tar([
+            {"name": "keep-app", "ver": "1.0-1"},
+            {"name": "script-only", "ver": "1.0-1"},
+            {"name": "excluded-pkg", "ver": "1.0-1"},
+        ]))
+        if extra_bytes is None:
+            extra_bytes = make_db_tar([
+                {"name": "cachy-split-app", "base": "cachy-split", "ver": "1.0-1"},
+                {"name": "cachy-split-lib", "base": "cachy-split", "ver": "1.0-1"},
+            ])
+        (self.sync_dir / "extra.db").write_bytes(extra_bytes)
+
+    def _run_update(self, cfg):
+        self.cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        env = {
+            "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "DBPATH": str(self.db_dir),
+            "LOCAL_DB_DIR": str(self.local_dir),
+            "MOCK_PACMAN_CFG": str(self.cfg_path),
+        }
+        return subprocess.run(
+            ["bash", str(self.script)],
+            cwd=self.work_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_update_list_writes_packages_and_aborts_on_subprocess_failures(self):
+        self._write_sync_dbs()
+        self._write_local_desc("keep-app", "1.0-1", "keep-app")
+        self._write_local_desc("script-only", "1.0-1", "script-only")
+        self._write_local_desc("excluded-pkg", "1.0-1", "excluded-pkg")
+        self._write_local_desc("cachy-split-app", "1.0-1", "cachy-split")
+        (self.work_dir / "exclude.txt").write_text("# comment\nexcluded-pkg\n", encoding="utf-8")
+
+        res = self._run_update(self._base_cfg())
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.work_dir / "packages.txt").read_text(encoding="utf-8"), "keep-app\n")
+        self.assertFalse((self.work_dir / "packages.txt.tmp").exists())
+
+        # Every subprocess failure that previously hid inside <(...) must now abort cleanly
+        for fail_mode in ("Sl_cachy", "Sl_arch", "Q", "Qq", "Ql", "Ql_badline"):
+            (self.work_dir / "packages.txt").write_text("sentinel\n", encoding="utf-8")
+            cfg = self._base_cfg()
+            cfg["fail_on"] = fail_mode
+            res = self._run_update(cfg)
+            self.assertNotEqual(res.returncode, 0, f"expected abort on {fail_mode}")
+            self.assertEqual((self.work_dir / "packages.txt").read_text(encoding="utf-8"), "sentinel\n", fail_mode)
+            self.assertFalse((self.work_dir / "packages.txt.tmp").exists(), fail_mode)
+
+        # Corrupt Arch sync db must abort instead of leaving cachy_bases incomplete
+        (self.work_dir / "packages.txt").write_text("sentinel\n", encoding="utf-8")
+        self._write_sync_dbs(extra_bytes=b"garbage-not-tar")
+        res = self._run_update(self._base_cfg())
+        self.assertNotEqual(res.returncode, 0, "expected abort on corrupt extra.db")
+        self.assertEqual((self.work_dir / "packages.txt").read_text(encoding="utf-8"), "sentinel\n")
+        self.assertFalse((self.work_dir / "packages.txt.tmp").exists())
+
+        # Invalid extended regex in exclude.txt must abort
+        self._write_sync_dbs()
+        (self.work_dir / "exclude.txt").write_text("[unclosed\n", encoding="utf-8")
+        res = self._run_update(self._base_cfg())
+        self.assertNotEqual(res.returncode, 0, "expected abort on invalid exclude.txt regex")
+        self.assertEqual((self.work_dir / "packages.txt").read_text(encoding="utf-8"), "sentinel\n")
+        self.assertFalse((self.work_dir / "packages.txt.tmp").exists())
 
 
 if __name__ == "__main__":
