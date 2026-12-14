@@ -1,4 +1,4 @@
-"""Offline unittest suite for arch-v3-local, plan.sh, and publish.sh.
+"""Offline unittest suite for arch-v3-local, plan.sh, build.sh, and publish.sh.
 
 Runnable offline with no external dependencies, network, systemd, or /etc access:
     python3 -I -m unittest
@@ -23,7 +23,9 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_PY = REPO_ROOT / "local" / "arch-v3-local.py"
 PLAN_SH = REPO_ROOT / "plan.sh"
+BUILD_SH = REPO_ROOT / "build.sh"
 PUBLISH_SH = REPO_ROOT / "publish.sh"
+BUILDOPTS_CONF = REPO_ROOT / "buildopts.conf"
 SEVEN_DAYS = 7 * 86400
 MOCK_FPR = "961B79D8618A4C989D5296C9991A2D2746959E13"
 
@@ -74,8 +76,8 @@ def make_db_tar(entries, include_files=False):
     return buf.getvalue()
 
 
-def make_pkg_tar(pkgname, pkgbase, pkgver):
-    """Build a minimal .tar.gz package containing .PKGINFO."""
+def make_pkg_tar(pkgname, pkgbase, pkgver, buildenv=("!distcc", "color", "!ccache", "check", "!sign")):
+    """Build a minimal .tar.gz package containing .PKGINFO and .BUILDINFO."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as t:
         body = f"pkgname = {pkgname}\npkgbase = {pkgbase}\npkgver = {pkgver}\n".encode("utf-8")
@@ -83,6 +85,18 @@ def make_pkg_tar(pkgname, pkgbase, pkgver):
         ti.size = len(body)
         ti.mode = 0o644
         t.addfile(ti, io.BytesIO(body))
+        if buildenv is not None:
+            bi_lines = [
+                "format = 2",
+                f"pkgname = {pkgname}",
+                f"pkgbase = {pkgbase}",
+                f"pkgver = {pkgver}",
+            ] + [f"buildenv = {e}" for e in buildenv]
+            bi_body = ("\n".join(bi_lines) + "\n").encode("utf-8")
+            bi = tarfile.TarInfo(".BUILDINFO")
+            bi.size = len(bi_body)
+            bi.mode = 0o644
+            t.addfile(bi, io.BytesIO(bi_body))
     return buf.getvalue()
 
 
@@ -459,6 +473,126 @@ def save_entries(path, entries):
 
 save_entries(db_path, db_entries)
 save_entries(files_path, files_entries)
+'''
+
+SUDO_SHIM_CODE = r'''
+import os, sys
+
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "-u":
+    args = args[2:]
+if not args:
+    sys.exit(2)
+os.execvp(args[0], args)
+'''
+
+GIT_SHIM_CODE = r'''
+import os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if not args or args[0] != "clone":
+    sys.exit(2)
+dest = Path(args[-1])
+dest.mkdir(parents=True, exist_ok=True)
+base = os.environ["MOCK_PKGBASE"]
+ver = os.environ.get("MOCK_PKGVER", "1.0")
+rel = os.environ.get("MOCK_PKGREL", "1")
+(dest / "PKGBUILD").write_text(
+    f"pkgname={base}\npkgbase={base}\npkgver={ver}\npkgrel={rel}\n",
+    encoding="utf-8",
+)
+'''
+
+PACMAN_SHIM_CODE = r'''
+import json, os, sys
+from pathlib import Path
+
+log_path = os.environ.get("MOCK_PACMAN_LOG")
+if log_path:
+    with Path(log_path).open("a", encoding="utf-8") as f:
+        f.write(json.dumps(sys.argv[1:]) + "\n")
+'''
+
+MAKEPKG_SHIM_CODE = r'''
+import io, json, os, subprocess, sys, tarfile
+from pathlib import Path
+
+args = sys.argv[1:]
+log_path = os.environ.get("MOCK_MAKEPKG_LOG")
+if log_path:
+    with Path(log_path).open("a", encoding="utf-8") as f:
+        f.write(json.dumps(args) + "\n")
+
+base = os.environ["MOCK_PKGBASE"]
+ver = os.environ.get("MOCK_PKGVER", "1.0")
+pkgrel = "1.0"
+pkgbuild = Path("PKGBUILD")
+if pkgbuild.is_file():
+    for ln in pkgbuild.read_text(encoding="utf-8").splitlines():
+        if ln.startswith("pkgrel="):
+            pkgrel = ln.split("=", 1)[1].strip()
+            break
+
+if "--printsrcinfo" in args:
+    print(f"pkgbase = {base}\n\tpkgver = {ver}\n\tpkgrel = {pkgrel}\n\tdepends = glibc\n\npkgname = {base}")
+    sys.exit(0)
+
+if "--verifysource" in args:
+    sys.exit(0)
+
+mc = os.environ["MAKEPKG_CONF"]
+mcd = os.environ["MAKEPKG_CONF_D"]
+res = subprocess.run(
+    [
+        "bash", "-c",
+        'source "$1"; shopt -s nullglob; for f in "$2"/*.conf; do source "$f"; done; printf "%s\\n" "${BUILDENV[@]}"',
+        "_", mc, mcd,
+    ],
+    capture_output=True, text=True, check=True,
+)
+buildenv = [ln for ln in res.stdout.splitlines() if ln]
+
+if os.environ.get("MOCK_TOUCH_BUILDOPTS_USED") == "1":
+    Path(os.environ["BUILD_TMP_DIR"], "buildopts-used").write_text("", encoding="utf-8")
+
+if "--nocheck" in args:
+    run_check = False
+elif "--check" in args:
+    run_check = True
+else:
+    eff = None
+    for e in buildenv:
+        if e in ("check", "!check"):
+            eff = e
+    run_check = (eff == "check")
+
+if run_check and os.environ.get("MOCK_CHECK_FAIL") == "1":
+    sys.stderr.write("==> ERROR: A failure occurred in check().\n")
+    sys.exit(1)
+
+fullver = f"{ver}-{pkgrel}"
+pkg_name = f"{base}-{fullver.replace(':', '.')}-x86_64.pkg.tar.zst"
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w:gz") as t:
+    pkginfo = f"pkgname = {base}\npkgbase = {base}\npkgver = {fullver}\n".encode("utf-8")
+    ti = tarfile.TarInfo(".PKGINFO")
+    ti.size = len(pkginfo)
+    ti.mode = 0o644
+    t.addfile(ti, io.BytesIO(pkginfo))
+
+    bi_lines = [
+        "format = 2",
+        f"pkgname = {base}",
+        f"pkgbase = {base}",
+        f"pkgver = {fullver}",
+    ] + [f"buildenv = {e}" for e in buildenv]
+    bi = ("\n".join(bi_lines) + "\n").encode("utf-8")
+    bti = tarfile.TarInfo(".BUILDINFO")
+    bti.size = len(bi)
+    bti.mode = 0o644
+    t.addfile(bti, io.BytesIO(bi))
+Path(pkg_name).write_bytes(buf.getvalue())
 '''
 
 
@@ -1142,6 +1276,8 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         self.gh_log = self.root / "gh.jsonl"
         for d in (self.bin_dir, self.rel_dir, self.work_dir):
             d.mkdir()
+        self.buildopts_file = self.work_dir / "buildopts.conf"
+        self.buildopts_file.write_text("", encoding="utf-8")
         write_py_shim(self.bin_dir, "gh", GH_SHIM_CODE)
         write_py_shim(self.bin_dir, "gpg", GPG_SHIM_CODE)
         write_py_shim(self.bin_dir, "repo-remove", REPO_REMOVE_SHIM_CODE)
@@ -1508,11 +1644,17 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             self.assertNotIn("foo 1.0-1 ok", state, label)
 
         # Positive control: valid single .PKGINFO with comments and '=' inside other fields succeeds
-        pkg_path.write_bytes(make_raw_pkg_tar([(
-            ".PKGINFO",
-            b"# Generated by makepkg 7.0.0\npkgname = foo\npkgbase = foo\npkgver = 1.0-1.0\n"
-            b"xdata = pkgtype=pkg\nurl = https://example.org/?a=1\n",
-        )]))
+        pkg_path.write_bytes(make_raw_pkg_tar([
+            (
+                ".PKGINFO",
+                b"# Generated by makepkg 7.0.0\npkgname = foo\npkgbase = foo\npkgver = 1.0-1.0\n"
+                b"xdata = pkgtype=pkg\nurl = https://example.org/?a=1\n",
+            ),
+            (
+                ".BUILDINFO",
+                b"format = 2\npkgname = foo\npkgbase = foo\npkgver = 1.0-1.0\nbuildenv = check\n",
+            ),
+        ]))
         res = self._run_publish(env)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["foo"])
@@ -1702,6 +1844,412 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         self.assertIn("badpkg 2.0-1 failed 2026-12-13\n", state)
         self.assertIn("goodpkg 1.0-1 ok\n", state)
         self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "badpkg 2.0-1 new\n")
+
+    def test_publish_rejects_nocheck_build_without_buildopts_entry_and_allows_opted_out(self):
+        orig_foo = make_pkg_tar("foo", "foo", "1.0-1.0")
+        entries = [
+            {"name": "foo", "base": "foo", "ver": "1.0-1.0", "filename": "foo-1.0-1.0-x86_64.pkg.tar.zst"},
+        ]
+        self._put_signed_asset("arch-v3.db", make_db_tar(entries))
+        self._put_signed_asset("arch-v3.files", make_db_tar(entries, include_files=True))
+        self._put_signed_asset("foo-1.0-1.0-x86_64.pkg.tar.zst", orig_foo)
+        self._put_signed_asset("state.txt", b"# generated 1000\nfoo 1.0-1 ok 1000\n")
+
+        foo_dir = self.work_dir / "pkgs" / "pkg-foo"
+        foo_dir.mkdir(parents=True)
+        (foo_dir / "foo-2.0-1.0-x86_64.pkg.tar.zst").write_bytes(
+            make_pkg_tar("foo", "foo", "2.0-1.0", buildenv=("!distcc", "color", "!ccache", "!sign", "!check"))
+        )
+        good_dir = self.work_dir / "pkgs" / "pkg-good"
+        good_dir.mkdir(parents=True)
+        (good_dir / "good-1.0-1.0-x86_64.pkg.tar.zst").write_bytes(make_pkg_tar("good", "good", "1.0-1.0"))
+
+        res = self._run_publish({
+            "NEED": '[{"base":"foo","ver":"2.0-1","tag":"2.0-1"},{"base":"good","ver":"1.0-1","tag":"1.0-1"}]',
+            "NEED_PKGS": '{"foo":{"foo":"2.0-1"},"good":{"good":"1.0-1"}}',
+            "OUTDATED": '{"foo":1000}',
+            "NOW": "2000",
+            "TODAY": "2026-12-13",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("skipped check()", res.stderr)
+        self.assertFalse((self.rel_dir / "foo-2.0-1.0-x86_64.pkg.tar.zst").exists())
+        self.assertFalse((self.rel_dir / "foo-2.0-1.0-x86_64.pkg.tar.zst.sig").exists())
+        self.assertEqual((self.rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst").read_bytes(), orig_foo)
+        self.assertTrue((self.rel_dir / "good-1.0-1.0-x86_64.pkg.tar.zst").is_file())
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["foo", "good"])
+        state = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn("foo 1.0-1 ok 1000\n", state)
+        self.assertIn("foo 2.0-1 failed 2026-12-13\n", state)
+        self.assertIn("good 1.0-1 ok\n", state)
+        self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "foo 2.0-1 new\n")
+
+        # With an explicit nocheck <reason> entry in buildopts.conf, foo 2.0-1 is allowed to publish
+        self.buildopts_file.write_text("foo\tnocheck\tupstream tests require GPU\n", encoding="utf-8")
+        res = self._run_publish({
+            "NEED": '[{"base":"foo","ver":"2.0-1","tag":"2.0-1"}]',
+            "NEED_PKGS": '{"foo":{"foo":"2.0-1"}}',
+            "OUTDATED": '{"foo":1000}',
+            "NOW": "3000",
+            "TODAY": "2026-12-13",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((self.rel_dir / "foo-2.0-1.0-x86_64.pkg.tar.zst").is_file())
+        self.assertTrue((self.rel_dir / "foo-2.0-1.0-x86_64.pkg.tar.zst.sig").is_file())
+        state2 = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn("foo 2.0-1 ok\n", state2)
+        self.assertNotIn("foo 2.0-1 failed", state2)
+        self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "")
+
+    def test_publish_buildinfo_antispoofing_and_malformed_buildopts_rejected(self):
+        self._put_signed_asset("state.txt", b"# generated 1000\n")
+        pkg_dir = self.work_dir / "pkgs" / "pkg-foo"
+        pkg_dir.mkdir(parents=True)
+        pkg_path = pkg_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst"
+        env = {
+            "NEED": '[{"base":"foo","ver":"1.0-1","tag":"1.0-1"}]',
+            "NEED_PKGS": '{"foo":{"foo":"1.0-1"}}',
+            "NOW": "2000",
+            "TODAY": "2026-12-13",
+        }
+        valid_pkginfo = b"pkgname = foo\npkgbase = foo\npkgver = 1.0-1.0\n"
+        bad_cases = [
+            ("missing_buildinfo", [(".PKGINFO", valid_pkginfo)]),
+            ("dup_buildinfo", [
+                (".PKGINFO", valid_pkginfo),
+                (".BUILDINFO", b"buildenv = check\n"),
+                (".BUILDINFO", b"buildenv = !check\n"),
+            ]),
+            ("dot_slash_buildinfo", [
+                (".PKGINFO", valid_pkginfo),
+                (".BUILDINFO", b"buildenv = check\n"),
+                ("./.BUILDINFO", b"buildenv = !check\n"),
+            ]),
+            ("nul_byte_buildinfo", [
+                (".PKGINFO", valid_pkginfo),
+                (".BUILDINFO", b"buildenv = check\n\x00buildenv = !check\n"),
+            ]),
+            ("missing_check_in_buildenv", [
+                (".PKGINFO", valid_pkginfo),
+                (".BUILDINFO", b"format = 2\nbuildenv = color\n"),
+            ]),
+            ("conflicting_check_and_nocheck", [
+                (".PKGINFO", valid_pkginfo),
+                (".BUILDINFO", b"buildenv = check\nbuildenv = !check\n"),
+            ]),
+            ("malformed_buildenv_nospace", [
+                (".PKGINFO", valid_pkginfo),
+                (".BUILDINFO", b"buildenv=check\n"),
+            ]),
+            ("malformed_buildenv_cr", [
+                (".PKGINFO", valid_pkginfo),
+                (".BUILDINFO", b"buildenv = check\r\n"),
+            ]),
+        ]
+        for label, members in bad_cases:
+            pkg_path.write_bytes(make_raw_pkg_tar(members))
+            res = self._run_publish(env)
+            self.assertEqual(res.returncode, 0, f"{label}: {res.stderr}")
+            self.assertIn("ERROR:", res.stderr, label)
+            self.assertFalse((self.rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst").exists(), label)
+            self.assertFalse((self.rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst.sig").exists(), label)
+            self.assertFalse((self.rel_dir / "arch-v3.db").exists(), label)
+            self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "foo 1.0-1 new\n", label)
+            state = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
+            self.assertIn("foo 1.0-1 failed 2026-12-13\n", state, label)
+            self.assertNotIn("foo 1.0-1 ok", state, label)
+
+        # Malformed or missing buildopts.conf fails closed (aborts publish)
+        pkg_path.write_bytes(make_pkg_tar("foo", "foo", "1.0-1.0"))
+        bad_conf = self.work_dir / "bad-buildopts.conf"
+        for label, content in [
+            ("missing_file", None),
+            ("nocheck_no_tab", "foo\tnocheck\n"),
+            ("nocheck_empty_reason", "foo\tnocheck\t\n"),
+            ("nocheck_spaces_reason", "foo\tnocheck\t   \t \n"),
+            ("unknown_tool", "foo\tbadtool\targ\n"),
+            ("space_separated", "foo nocheck reason\n"),
+        ]:
+            call_env = dict(env)
+            if content is None:
+                call_env["BUILDOPTS_FILE"] = str(self.work_dir / "does-not-exist.conf")
+            else:
+                bad_conf.write_text(content, encoding="utf-8")
+                call_env["BUILDOPTS_FILE"] = str(bad_conf)
+            res = self._run_publish(call_env)
+            self.assertNotEqual(res.returncode, 0, f"expected fail-closed for {label}")
+            self.assertIn("ERROR:", res.stderr, label)
+            self.assertFalse((self.rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst").exists(), label)
+            self.assertFalse((self.rel_dir / "arch-v3.db").exists(), label)
+
+
+class TestBuildCheckAndBuildopts(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        write_py_shim(self.bin_dir, "sudo", SUDO_SHIM_CODE)
+        write_py_shim(self.bin_dir, "git", GIT_SHIM_CODE)
+        write_py_shim(self.bin_dir, "pacman", PACMAN_SHIM_CODE)
+        write_py_shim(self.bin_dir, "makepkg", MAKEPKG_SHIM_CODE)
+        self.run_idx = 0
+
+    def _run_build(self, base, tag, buildopts_text="", buildopts_path=None, extra_env=None):
+        self.run_idx += 1
+        run_dir = self.root / f"run-{self.run_idx}"
+        etc_dir = run_dir / "etc"
+        conf_d = etc_dir / "makepkg.conf.d"
+        builder_home = run_dir / "builder"
+        wrapper_dir = run_dir / "local-bin"
+        tmp_dir = run_dir / "tmp"
+        out_dir = run_dir / "out"
+        for d in (conf_d, builder_home, wrapper_dir, tmp_dir, out_dir):
+            d.mkdir(parents=True)
+        makepkg_conf = etc_dir / "makepkg.conf"
+        makepkg_conf.write_text(
+            'CFLAGS="-march=x86-64 -mtune=generic -O2 -pipe"\n'
+            'CXXFLAGS="$CFLAGS"\n'
+            'BUILDENV=(!distcc color !ccache check !sign)\n'
+            'OPTIONS=(strip docs !libtool !staticlibs emptydirs zipman purge debug lto)\n',
+            encoding="utf-8",
+        )
+        if buildopts_path is None:
+            buildopts_path = run_dir / "buildopts.conf"
+            buildopts_path.write_text(buildopts_text, encoding="utf-8")
+        makepkg_log = run_dir / "makepkg.jsonl"
+        pacman_log = run_dir / "pacman.jsonl"
+        ver, _, rel = tag.rpartition("-")
+        env = {
+            "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "SKIP_CONTAINER_SETUP": "1",
+            "OUT_DIR": str(out_dir),
+            "BUILDOPTS_FILE": str(buildopts_path),
+            "MAKEPKG_CONF": str(makepkg_conf),
+            "MAKEPKG_CONF_D": str(conf_d),
+            "BUILDER_HOME": str(builder_home),
+            "WRAPPER_DIR": str(wrapper_dir),
+            "BUILD_TMP_DIR": str(tmp_dir),
+            "MOCK_PKGBASE": base,
+            "MOCK_PKGVER": ver or "1.0",
+            "MOCK_PKGREL": rel or "1",
+            "MOCK_MAKEPKG_LOG": str(makepkg_log),
+            "MOCK_PACMAN_LOG": str(pacman_log),
+        }
+        if extra_env:
+            env.update(extra_env)
+        res = subprocess.run(
+            ["bash", str(BUILD_SH), base, tag],
+            cwd=run_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        mk_calls = (
+            [json.loads(ln) for ln in makepkg_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if makepkg_log.is_file()
+            else []
+        )
+        pm_calls = (
+            [json.loads(ln) for ln in pacman_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if pacman_log.is_file()
+            else []
+        )
+        return res, out_dir, mk_calls, pm_calls
+
+    def _read_buildinfo(self, pkg_path):
+        with tarfile.open(pkg_path, "r:*") as t:
+            f = t.extractfile(".BUILDINFO")
+            self.assertIsNotNone(f)
+            assert f is not None
+            return f.read().decode("utf-8")
+
+    def test_build_runs_check_by_default_and_failing_check_aborts_without_artifacts(self):
+        res, out_dir, mk_calls, _ = self._run_build("foo", "1.0-1")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("--check", mk_calls[-1])
+        self.assertNotIn("--nocheck", mk_calls[-1])
+        pkgs = sorted(out_dir.glob("*.pkg.tar.zst"))
+        self.assertEqual([p.name for p in pkgs], ["foo-1.0-1.0-x86_64.pkg.tar.zst"])
+        bi = self._read_buildinfo(pkgs[0])
+        self.assertIn("buildenv = check\n", bi)
+        self.assertNotIn("buildenv = !check\n", bi)
+
+        # Failing check() aborts the build and produces zero artifacts
+        res, out_dir, mk_calls, _ = self._run_build("foo", "1.0-1", extra_env={"MOCK_CHECK_FAIL": "1"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("failure occurred in check()", res.stderr)
+        self.assertIn("--check", mk_calls[-1])
+        self.assertEqual(list(out_dir.glob("*.pkg.tar.zst")), [])
+
+    def test_build_nocheck_opt_out_parsing_and_missing_reason_rejected(self):
+        conf = (
+            "# valid opt-out alongside deps and makepkg\n"
+            "foo\tdeps\textra-dep\n"
+            'foo\tmakepkg\tCFLAGS+=" -O2"\n'
+            "foo\tnocheck\tupstream suite needs GPU\n"
+        )
+        res, out_dir, mk_calls, pm_calls = self._run_build(
+            "foo", "1.0-1", buildopts_text=conf, extra_env={"MOCK_CHECK_FAIL": "1"},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("--nocheck", mk_calls[-1])
+        self.assertNotIn("--check", mk_calls[-1])
+        self.assertTrue(any("extra-dep" in call for call in pm_calls))
+        pkgs = sorted(out_dir.glob("*.pkg.tar.zst"))
+        self.assertEqual([p.name for p in pkgs], ["foo-1.0-1.0-x86_64.pkg.tar.zst"])
+        bi = self._read_buildinfo(pkgs[0])
+        self.assertIn("buildenv = !check\n", bi)
+        self.assertNotIn("buildenv = check\n", bi)
+
+        bad_configs = [
+            ("nocheck_no_tab", "foo\tnocheck\n"),
+            ("nocheck_empty_reason", "foo\tnocheck\t\n"),
+            ("nocheck_whitespace_reason", "foo\tnocheck\t   \t \n"),
+            ("nocheck_other_pkg_missing_reason", "other\tnocheck\n"),
+            ("unknown_tool", "foo\tunknown\targ\n"),
+            ("space_separated", "foo nocheck needs GPU\n"),
+            ("makepkg_bypass_buildenv", "foo\tmakepkg\tBUILDENV+=(!check)\n"),
+        ]
+        for label, text in bad_configs:
+            res, out_dir, _, _ = self._run_build("foo", "1.0-1", buildopts_text=text)
+            self.assertNotEqual(res.returncode, 0, f"expected fail-closed for {label}")
+            self.assertIn("ERROR:", res.stderr, label)
+            self.assertEqual(list(out_dir.glob("*.pkg.tar.zst")), [], label)
+
+        res, out_dir, _, _ = self._run_build("foo", "1.0-1", buildopts_path=self.root / "missing-buildopts.conf")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("ERROR:", res.stderr)
+        self.assertEqual(list(out_dir.glob("*.pkg.tar.zst")), [])
+
+    def test_repo_buildopts_default_nocheck_list_is_empty_and_valid(self):
+        nocheck_entries = []
+        for raw in BUILDOPTS_CONF.read_text(encoding="utf-8").splitlines():
+            if not raw.strip() or raw.lstrip().startswith("#"):
+                continue
+            parts = raw.split("\t", 2)
+            self.assertEqual(len(parts), 3, f"expected 3 tab-separated columns: {raw!r}")
+            pkgbase, tool, args = parts
+            self.assertTrue(pkgbase.strip(), raw)
+            self.assertIn(tool, {"meson", "cmake", "deps", "makepkg", "nocheck"}, raw)
+            self.assertTrue(args.strip(), raw)
+            if tool == "nocheck":
+                nocheck_entries.append((pkgbase, args))
+        self.assertEqual(nocheck_entries, [])
+
+        for base, tag in (("foo", "1.0-1"), ("systemd", "257-1")):
+            res, out_dir, mk_calls, _ = self._run_build(base, tag, buildopts_path=BUILDOPTS_CONF)
+            self.assertEqual(res.returncode, 0, f"{base}: {res.stderr}")
+            self.assertIn("--check", mk_calls[-1], base)
+            self.assertNotIn("--nocheck", mk_calls[-1], base)
+            pkgs = sorted(out_dir.glob("*.pkg.tar.zst"))
+            self.assertEqual(len(pkgs), 1, base)
+            bi = self._read_buildinfo(pkgs[0])
+            self.assertIn("buildenv = check\n", bi, base)
+            self.assertNotIn("buildenv = !check\n", bi, base)
+
+    def test_build_to_publish_end_to_end_check_consistency(self):
+        pub_bin = self.root / "pub_bin"
+        rel_dir = self.root / "rel"
+        pub_work = self.root / "pub_work"
+        gh_log = self.root / "pub_gh.jsonl"
+        for d in (pub_bin, rel_dir, pub_work):
+            d.mkdir()
+        write_py_shim(pub_bin, "gh", GH_SHIM_CODE)
+        write_py_shim(pub_bin, "gpg", GPG_SHIM_CODE)
+        write_py_shim(pub_bin, "repo-remove", REPO_REMOVE_SHIM_CODE)
+        write_py_shim(pub_bin, "repo-add", REPO_ADD_SHIM_CODE)
+        if shutil.which("jq") is None:
+            write_py_shim(pub_bin, "jq", JQ_SHIM_CODE)
+
+        def put_signed(name, data):
+            (rel_dir / name).write_bytes(data)
+            (rel_dir / f"{name}.sig").write_bytes(mock_sig(data))
+
+        def run_pub(extra_env):
+            repo_sub = pub_work / "repo"
+            if repo_sub.exists():
+                shutil.rmtree(repo_sub)
+            env = {
+                "PATH": f"{pub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "SKIP_PACMAN_INSTALL": "1",
+                "GITHUB_REPOSITORY": "owner/arch-v3-repo",
+                "GPG_PRIVATE_KEY": "MOCK-PRIVATE-KEY",
+                "MOCK_RELEASE_DIR": str(rel_dir),
+                "MOCK_GH_LOG": str(gh_log),
+            }
+            env.update(extra_env)
+            return subprocess.run(
+                ["bash", str(PUBLISH_SH)],
+                cwd=pub_work,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        orig_baz = make_pkg_tar("baz", "baz", "1.0-1.0")
+        entries = [{"name": "baz", "base": "baz", "ver": "1.0-1.0", "filename": "baz-1.0-1.0-x86_64.pkg.tar.zst"}]
+        put_signed("arch-v3.db", make_db_tar(entries))
+        put_signed("arch-v3.files", make_db_tar(entries, include_files=True))
+        put_signed("baz-1.0-1.0-x86_64.pkg.tar.zst", orig_baz)
+        put_signed("state.txt", b"# generated 1000\nbaz 1.0-1 ok 1000\n")
+
+        # 1. foo built with nocheck, bar built with check, baz fails check()
+        res_foo, out_foo, _, _ = self._run_build("foo", "1.0-1", buildopts_text="foo\tnocheck\trequires GPU\n")
+        self.assertEqual(res_foo.returncode, 0, res_foo.stderr)
+        res_bar, out_bar, _, _ = self._run_build("bar", "1.0-1")
+        self.assertEqual(res_bar.returncode, 0, res_bar.stderr)
+        res_baz, out_baz, _, _ = self._run_build("baz", "2.0-1", extra_env={"MOCK_CHECK_FAIL": "1"})
+        self.assertNotEqual(res_baz.returncode, 0)
+        self.assertEqual(list(out_baz.glob("*.pkg.tar.zst")), [])
+
+        for base, src_out in (("foo", out_foo), ("bar", out_bar)):
+            dst = pub_work / "pkgs" / f"pkg-{base}"
+            dst.mkdir(parents=True)
+            for p in src_out.glob("*.pkg.tar.zst"):
+                shutil.copyfile(p, dst / p.name)
+
+        # Publish with empty buildopts.conf: bar publishes, foo rejected (no nocheck), baz stays at 1.0-1
+        pub_conf = pub_work / "buildopts.conf"
+        pub_conf.write_text("", encoding="utf-8")
+        res = run_pub({
+            "NEED": '[{"base":"foo","ver":"1.0-1","tag":"1.0-1"},{"base":"bar","ver":"1.0-1","tag":"1.0-1"},{"base":"baz","ver":"2.0-1","tag":"2.0-1"}]',
+            "NEED_PKGS": '{"foo":{"foo":"1.0-1"},"bar":{"bar":"1.0-1"},"baz":{"baz":"2.0-1"}}',
+            "OUTDATED": '{"baz":1000}',
+            "NOW": "2000",
+            "TODAY": "2026-12-13",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("skipped check()", res.stderr)
+        self.assertTrue((rel_dir / "bar-1.0-1.0-x86_64.pkg.tar.zst").is_file())
+        self.assertFalse((rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst").exists())
+        self.assertFalse((rel_dir / "baz-2.0-1.0-x86_64.pkg.tar.zst").exists())
+        self.assertEqual((rel_dir / "baz-1.0-1.0-x86_64.pkg.tar.zst").read_bytes(), orig_baz)
+        self.assertEqual(db_pkg_names((rel_dir / "arch-v3.db").read_bytes()), ["bar", "baz"])
+        state = (rel_dir / "state.txt").read_text(encoding="utf-8")
+        self.assertIn("bar 1.0-1 ok\n", state)
+        self.assertIn("foo 1.0-1 failed 2026-12-13\n", state)
+        self.assertIn("baz 1.0-1 ok 1000\n", state)
+        self.assertIn("baz 2.0-1 failed 2026-12-13\n", state)
+        self.assertEqual((pub_work / "failures.txt").read_text(encoding="utf-8"), "foo 1.0-1 new\nbaz 2.0-1 new\n")
+
+        # Once publish.sh sees foo's nocheck <reason> entry, foo publishes cleanly
+        pub_conf.write_text("foo\tnocheck\trequires GPU\n", encoding="utf-8")
+        res = run_pub({
+            "NEED": '[{"base":"foo","ver":"1.0-1","tag":"1.0-1"}]',
+            "NEED_PKGS": '{"foo":{"foo":"1.0-1"}}',
+            "OUTDATED": '{"baz":1000}',
+            "NOW": "3000",
+            "TODAY": "2026-12-13",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst").is_file())
+        self.assertEqual(db_pkg_names((rel_dir / "arch-v3.db").read_bytes()), ["bar", "baz", "foo"])
+        self.assertIn("foo 1.0-1 ok\n", (rel_dir / "state.txt").read_text(encoding="utf-8"))
+        self.assertEqual((pub_work / "failures.txt").read_text(encoding="utf-8"), "")
 
 
 class TestLocalConcurrencyAndUnitConfig(unittest.TestCase):

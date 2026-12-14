@@ -21,6 +21,8 @@ STALE=${STALE:-[]}
 DROP=${DROP:-[]}
 NEED=${NEED:-[]}
 [ -n "${NEED_PKGS:-}" ] || NEED_PKGS='{}'
+BUILDOPTS_FILE=${BUILDOPTS_FILE:-$PWD/buildopts.conf}
+[[ $BUILDOPTS_FILE == /* ]] || BUILDOPTS_FILE=$PWD/$BUILDOPTS_FILE
 
 if [ -z "${SKIP_PACMAN_INSTALL:-}" ]; then
   pacman -Syu --noconfirm --needed github-cli jq
@@ -73,6 +75,14 @@ extract_pkginfo() {
     bsdtar -xOf "$1" .PKGINFO
   else
     tar -xOf "$1" .PKGINFO
+  fi
+}
+
+extract_buildinfo() {
+  if command -v bsdtar >/dev/null 2>&1; then
+    bsdtar -xOf "$1" .BUILDINFO
+  else
+    tar -xOf "$1" .BUILDINFO
   fi
 }
 
@@ -230,6 +240,35 @@ verified_dests=()
 replaced_bases=()
 declare -A seen_dest=()
 if [ -z "${PRUNE:-}" ]; then
+  [ -f "$BUILDOPTS_FILE" ] || { echo "ERROR: missing buildopts file '$BUILDOPTS_FILE'" >&2; exit 1; }
+  declare -A nocheck_allowed=()
+  while IFS= read -r bo_line || [ -n "$bo_line" ]; do
+    [[ $bo_line =~ ^[[:space:]]*$ || $bo_line =~ ^[[:space:]]*# ]] && continue
+    [[ $bo_line == *$'\t'* ]] || { echo "ERROR: malformed line in $BUILDOPTS_FILE: $bo_line" >&2; exit 1; }
+    bo_b=${bo_line%%$'\t'*}
+    bo_rest=${bo_line#*$'\t'}
+    [[ $bo_b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgbase '$bo_b' in $BUILDOPTS_FILE" >&2; exit 1; }
+    if [[ $bo_rest == *$'\t'* ]]; then
+      bo_tool=${bo_rest%%$'\t'*}
+      bo_args=${bo_rest#*$'\t'}
+    else
+      bo_tool=$bo_rest
+      bo_args=""
+    fi
+    case $bo_tool in
+      meson|cmake|deps|makepkg)
+        [[ $bo_args =~ [^[:space:]] ]] || { echo "ERROR: missing args for '$bo_b' ($bo_tool) in $BUILDOPTS_FILE" >&2; exit 1; }
+        ;;
+      nocheck)
+        [[ $bo_args =~ [^[:space:]] ]] || { echo "ERROR: nocheck for '$bo_b' requires a reason in $BUILDOPTS_FILE" >&2; exit 1; }
+        nocheck_allowed[$bo_b]=1
+        ;;
+      *)
+        echo "ERROR: unknown tool '$bo_tool' in $BUILDOPTS_FILE" >&2; exit 1
+        ;;
+    esac
+  done < "$BUILDOPTS_FILE"
+
   jq -r '.[] | "\(.base)\t\(.ver)"' <<<"$NEED" > "$tmp/need.tsv"
   jq -r 'to_entries[] | .key as $b | .value | to_entries[] | "\($b)\t\(.key)\t\(.value)"' <<<"$NEED_PKGS" > "$tmp/need_pkgs.tsv"
   declare -A exp_sub_ver=() exp_pkg_cnt=()
@@ -318,6 +357,59 @@ if [ -z "${PRUNE:-}" ]; then
           }
         ' "$tmp/pkginfo"); then
           echo "ERROR: invalid or spoofed .PKGINFO in '$raw_n' for $b" >&2
+          base_ok=0; break
+        fi
+        if ! LC_ALL=C awk '
+          {
+            if ($0 == ".BUILDINFO") exact++
+            p = $0
+            while (sub(/^(\.\/|\/)/, "", p)) {}
+            sub(/\/+$/, "", p)
+            if (p == ".BUILDINFO") norm++
+          }
+          END { exit !(exact == 1 && norm == 1) }
+        ' "$tmp/pkg_members"; then
+          echo "ERROR: artifact '$raw_n' in pkg-$b must contain exactly one .BUILDINFO member" >&2
+          base_ok=0; break
+        fi
+        if ! extract_buildinfo "$f" > "$tmp/buildinfo"; then
+          echo "ERROR: cannot extract .BUILDINFO from '$raw_n' for $b" >&2
+          base_ok=0; break
+        fi
+        if ! bi_orig_bytes=$(wc -c < "$tmp/buildinfo") \
+          || ! bi_nonul_bytes=$(LC_ALL=C tr -d '\0' < "$tmp/buildinfo" | wc -c) \
+          || (( bi_orig_bytes != bi_nonul_bytes )); then
+          echo "ERROR: NUL byte detected in .BUILDINFO of '$raw_n' for $b" >&2
+          base_ok=0; break
+        fi
+        if ! buildinfo_check=$(LC_ALL=C awk '
+          BEGIN { seen_check = 0; seen_nocheck = 0 }
+          /^[[:space:]]*buildenv[[:space:]]*=/ {
+            if ($0 ~ /\r/) { bad = 1; next }
+            if ($0 ~ /^buildenv = /) {
+              val = substr($0, 12)
+              if (val == "" || val ~ /[[:space:]]/) { bad = 1; next }
+              if (val == "check") seen_check = 1
+              else if (val == "!check") seen_nocheck = 1
+            } else {
+              bad = 1
+            }
+          }
+          END {
+            if (bad || (seen_check + seen_nocheck) != 1) exit 1
+            print (seen_check ? "check" : "!check")
+          }
+        ' "$tmp/buildinfo"); then
+          echo "ERROR: invalid or spoofed .BUILDINFO in '$raw_n' for $b" >&2
+          base_ok=0; break
+        fi
+        if [ "$buildinfo_check" = "!check" ]; then
+          if [ -z "${nocheck_allowed[$b]:-}" ]; then
+            echo "ERROR: artifact '$raw_n' for $b skipped check() without nocheck entry in buildopts.conf" >&2
+            base_ok=0; break
+          fi
+        elif [ "$buildinfo_check" != check ]; then
+          echo "ERROR: unexpected .BUILDINFO check state '$buildinfo_check' in '$raw_n' for $b" >&2
           base_ok=0; break
         fi
         IFS=$'\t' read -r pb pn pv <<<"$parsed_pkginfo"
