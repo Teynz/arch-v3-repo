@@ -8,18 +8,18 @@ Personal pacman repository: official Arch Linux packages rebuilt with `-march=x8
 
 | Part | Where | What |
 |---|---|---|
-| `update-list.sh` | laptop | Installed core/extra packages that are not in any CachyOS repo, scored by installed native (ELF) code per pkgbase (any native code; `MIN_KIB` optional threshold), minus `exclude.txt` → `packages.txt`, commit + push |
-| `plan` job | hourly (:53) | Compares Arch's current version (core/extra db, never testing) per pkgbase with `state.txt` (Arch version each build came from; equality check) |
-| `prune` job | when outdated | **Removes outdated packages immediately** (within ~1 h; later if a build run is still active, runs are serialized) so pacman falls back to Arch, never stays on a stale build |
-| `build` job | per pkgbase | Official PKGBUILD at the Arch release tag in a fresh `ghcr.io/archlinux/archlinux:base-devel` container (deps only from Arch; per-pkgbase build fixes and test/doc switches in `buildopts.conf`). Only `-march=x86-64-v3` (C/C++), `-C target-cpu=x86-64-v3` (Rust), `GOAMD64=v3` are changed; Arch's `-O2` etc. stay. pkgrel `N`→`N.1`, `N.M`→`N.(M+1)` (as ALHP). `--nocheck --skippgpcheck` (sources still verified by the PKGBUILD checksums). No secrets in this job |
-| `publish` job | after builds | Signs packages, uploads packages first and db last, deletes orphan assets, records failed builds in `state.txt` (retried on the next Arch version, once per UTC day, and on push/manual runs) |
+| `update-list.sh` | laptop | Installed core/extra pkgbases where no CachyOS repo ships any subpackage, scored by installed native (ELF) code per pkgbase (any native code; `MIN_KIB` optional threshold), minus `exclude.txt` → `packages.txt`, commit + push on `main`; warns when an installed package now in CachyOS needs `pacman -Syuu` once |
+| `plan` job (`plan.sh`) | hourly (:53) | Queries Arch `core`/`extra` and all 4 CachyOS dbs (`cachyos-v3`, `cachyos-core-v3`, `cachyos-extra-v3`, `cachyos`; fails closed on lookup error). Excludes any pkgbase with a pkgname in CachyOS, tracks `outdated_since` in `state.txt` (never reset on later bumps), keeps outdated builds published while lag ≤ 7 days, and schedules pruning once > 7 days, dropped, gone from Arch, or shipped by CachyOS |
+| `prune` job (`publish.sh`) | before builds | Removes > 7 d stale, dropped, removed-from-Arch, or CachyOS-shipped pkgbases from the db, persists signed `state.txt` (`state.txt.sig`) with `outdated_since` and daily `# generated` heartbeat, and deletes orphan assets after a 24 h grace window |
+| `build` job (`build.sh`) | per pkgbase | Official PKGBUILD at the Arch release tag in a fresh `ghcr.io/archlinux/archlinux:base-devel` container (deps only from Arch; per-pkgbase build fixes, example/doc switches, `-O2` exclusions, and explicit `nocheck <reason>` opt-outs in `buildopts.conf`). C/C++ uses `-march=x86-64-v3 -O3 -mtune=znver3 -fomit-frame-pointer -momit-leaf-frame-pointer` (with `-O2` overrides in `buildopts.conf`), Rust uses `-C target-cpu=x86-64-v3`, Go uses `GOAMD64=v3`. pkgrel `N`→`N.0`, `N.M`→`N.(M+1)` (valid single-dot `makepkg` decimal; `N.0` sorts strictly below Arch's `N.1` rebuilds). Official `check()` test suites always run (`--check`; failing tests fail the build unless opted out via `nocheck <reason>` in `buildopts.conf`); `--skippgpcheck` (sources still verified by PKGBUILD checksums). No secrets in this job |
+| `publish` job (`publish.sh`) | after builds | Verifies artifact origin (`pkg-<base>`), `.PKGINFO` `pkgbase`/expected subpackages/versions, `.BUILDINFO` `check` state against `buildopts.conf`, and prior db/state signatures; signs packages and `state.txt`; uploads packages first, then files/db, then signed `state.txt`; retains replaced/removed package assets for 24 h before deleting; records failed builds in `state.txt` without removing a still-valid (≤ 7 d) build |
 | `keepalive` job | every run | Empty commit after 40 days without activity (GitHub disables cron workflows after 60 days) |
 
 Split packages (e.g. `systemd`, `systemd-libs`) are always built, published and removed together (per pkgbase).
 
 ## Use (pacman.conf, place after the CachyOS repos, before `[core]`)
 
-Recommended instead of the plain `Server` below: [`local/`](local/README.md), an on-demand local filter that only offers v3 builds of the current Arch version (stale or failed builds fall back to Arch automatically) and keeps `packages.txt` in sync with your installed packages.
+Recommended instead of the plain `Server` below: [`local/`](local/README.md), an on-demand local filter that enforces CachyOS precedence (pkgbase-atomic) and the 7-day lag limit client-side via signed `state.txt` (failing safe to official Arch if CI stalls or data is missing/corrupt) and keeps `packages.txt` in sync with your installed packages. Direct GitHub mode relies on CI pruning and cannot fail safe if CI stalls.
 
 ```
 [arch-v3]
