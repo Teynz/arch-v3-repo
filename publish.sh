@@ -60,6 +60,14 @@ db_descs() {
   fi
 }
 
+list_pkg_members() {
+  if command -v bsdtar >/dev/null 2>&1; then
+    bsdtar -tf "$1"
+  else
+    tar -tf "$1"
+  fi
+}
+
 extract_pkginfo() {
   if command -v bsdtar >/dev/null 2>&1; then
     bsdtar -xOf "$1" .PKGINFO
@@ -255,10 +263,50 @@ if [ -z "${PRUNE:-}" ]; then
         if [[ ! $raw_n =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+:-]*\.pkg\.tar\.zst$ ]]; then
           echo "ERROR: unsafe package filename '$raw_n' for $b" >&2; exit 1
         fi
-        pkginfo=$(extract_pkginfo "$f")
-        pb=$(awk -F' = ' '$1=="pkgbase"{print $2; exit}' <<<"$pkginfo")
-        pn=$(awk -F' = ' '$1=="pkgname"{print $2; exit}' <<<"$pkginfo")
-        pv=$(awk -F' = ' '$1=="pkgver"{print $2; exit}' <<<"$pkginfo")
+        list_pkg_members "$f" > "$tmp/pkg_members" || {
+          echo "ERROR: cannot list archive members of '$raw_n' for $b" >&2; exit 1
+        }
+        if ! LC_ALL=C awk '
+          {
+            if ($0 == ".PKGINFO") exact++
+            p = $0
+            while (sub(/^(\.\/|\/)/, "", p)) {}
+            sub(/\/+$/, "", p)
+            if (p == ".PKGINFO") norm++
+          }
+          END { exit !(exact == 1 && norm == 1) }
+        ' "$tmp/pkg_members"; then
+          echo "ERROR: artifact '$raw_n' in pkg-$b must contain exactly one .PKGINFO member" >&2; exit 1
+        fi
+        extract_pkginfo "$f" > "$tmp/pkginfo" || {
+          echo "ERROR: cannot extract .PKGINFO from '$raw_n' for $b" >&2; exit 1
+        }
+        parsed_pkginfo=$(LC_ALL=C awk '
+          /^[[:space:]]*(pkgbase|pkgname|pkgver)[[:space:]]*=/ {
+            if ($0 ~ /\r/) { bad = 1; next }
+            if ($0 ~ /^pkgbase = /) {
+              c["pkgbase"]++
+              v["pkgbase"] = substr($0, 11)
+            } else if ($0 ~ /^pkgname = /) {
+              c["pkgname"]++
+              v["pkgname"] = substr($0, 11)
+            } else if ($0 ~ /^pkgver = /) {
+              c["pkgver"]++
+              v["pkgver"] = substr($0, 10)
+            } else {
+              bad = 1
+            }
+          }
+          END {
+            if (bad || c["pkgbase"] != 1 || c["pkgname"] != 1 || c["pkgver"] != 1) exit 1
+            if (v["pkgbase"] == "" || v["pkgname"] == "" || v["pkgver"] == "") exit 1
+            if (v["pkgbase"] ~ /[[:space:]]/ || v["pkgname"] ~ /[[:space:]]/ || v["pkgver"] ~ /[[:space:]]/) exit 1
+            printf "%s\t%s\t%s\n", v["pkgbase"], v["pkgname"], v["pkgver"]
+          }
+        ' "$tmp/pkginfo") || {
+          echo "ERROR: invalid or spoofed .PKGINFO in '$raw_n' for $b" >&2; exit 1
+        }
+        IFS=$'\t' read -r pb pn pv <<<"$parsed_pkginfo"
         if [ -z "$pb" ] || [ "$pb" != "$b" ]; then
           echo "ERROR: artifact '$raw_n' in pkg-$b has pkgbase='$pb' (expected '$b')" >&2; exit 1
         fi
@@ -278,6 +326,10 @@ if [ -z "${PRUNE:-}" ]; then
           echo "ERROR: artifact '$raw_n' ($pn) has pkgver='$pv' (expected '$exp_sub_v3')" >&2; exit 1
         fi
         n=${raw_n//:/.}
+        exp_prefix="${pn}-${pv//:/.}-"
+        if [[ "$n" != "${exp_prefix}x86_64.pkg.tar.zst" && "$n" != "${exp_prefix}any.pkg.tar.zst" ]]; then
+          echo "ERROR: artifact filename '$raw_n' does not match verified '${exp_prefix}(x86_64|any).pkg.tar.zst'" >&2; exit 1
+        fi
         if [ -n "${seen_dest[$n]:-}" ]; then
           echo "ERROR: duplicate destination filename '$n'" >&2; exit 1
         fi

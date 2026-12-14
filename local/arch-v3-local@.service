@@ -7,9 +7,12 @@ ExecStart=/usr/bin/python3 -I /usr/local/lib/arch-v3-local/arch-v3-local.py
 StandardInput=null
 StandardError=journal
 RuntimeMaxSec=180
-# sandbox: unprivileged throwaway user, read-only system, private cache, no secrets reachable
-DynamicUser=yes
+# sandbox: dedicated static user (shared across concurrent Accept=yes instances), read-only system, private cache, no secrets reachable
+User=arch-v3-local
+Group=arch-v3-local
+NoNewPrivileges=yes
 CacheDirectory=arch-v3-local
+CacheDirectoryMode=0700
 UMask=0077
 ProtectSystem=strict
 ProtectHome=yes

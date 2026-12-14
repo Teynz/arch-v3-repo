@@ -28,8 +28,9 @@ published, pacman uses Arch's package; the next `pacman -Syu` after a successful
 - No secrets in this directory. The filter has no credentials; pushing uses your own git login in a
   user unit.
 - The filter listens on loopback only, refuses non-loopback peers, and has no standalone server mode.
-- It runs as a `DynamicUser` with a read-only system, no home directories, a seccomp filter, no
-  capabilities, and memory/task limits. It only writes to its own cache directory.
+- It runs as a dedicated unprivileged system user (`arch-v3-local`, created via `sysusers.d`) with
+  a read-only system, no home directories, a seccomp filter, no capabilities, and memory/task
+  limits. It only writes to its own `0700` cache directory (`/var/cache/arch-v3-local`).
 - Upstreams are constant https URLs (system CAs, hostname check, no proxy env, https-only
   redirects, size limits). Tarballs are parsed in memory (no extraction to disk); members are
   validated against a strict name pattern.
@@ -42,6 +43,8 @@ published, pacman uses Arch's package; the next `pacman -Syu` after a successful
 
 ```sh
 install -Dm644 local/arch-v3-local.py arch-v3-repo.asc -t /usr/local/lib/arch-v3-local/
+install -Dm644 local/arch-v3-local.sysusers /etc/sysusers.d/arch-v3-local.conf
+systemd-sysusers /etc/sysusers.d/arch-v3-local.conf
 install -Dm644 local/arch-v3-local.socket local/arch-v3-local@.service -t /etc/systemd/system/
 pacman-key --add arch-v3-repo.asc && pacman-key --lsign-key 961B79D8618A4C989D5296C9991A2D2746959E13
 systemctl daemon-reload && systemctl enable --now arch-v3-local.socket

@@ -19,6 +19,7 @@ Everything else: 404. Only constant https upstreams; no secrets in this file.
 """
 import base64
 import email.utils
+import fcntl
 import http.server
 import io
 import json
@@ -498,7 +499,10 @@ def _served_file():
 def _load_served_map(now):
     try:
         raw = json.loads(_served_file().read_text())
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as ex:
+        log(f"served.json: ERROR {type(ex).__name__}: {ex}")
         return {}
     if isinstance(raw, dict):
         return {k: float(v) for k, v in raw.items()
@@ -512,14 +516,28 @@ def write_served(names, now=None):
     """Merge served package filenames into a TTL-aged allow-list (never wipes active downloads)."""
     if now is None:
         now = time.time()
-    cur = _load_served_map(now)
-    exp = now + SERVED_TTL
-    for n in names:
-        cur[n] = exp
     sf = _served_file()
-    tmp = sf.with_name(f".{sf.name}.{os.getpid()}")
-    tmp.write_text(json.dumps(cur, sort_keys=True))
-    os.replace(tmp, sf)
+    lock_path = sf.with_name(f".{sf.name}.lock")
+    with lock_path.open("a+b") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            cur = _load_served_map(now)
+            exp = now + SERVED_TTL
+            for n in names:
+                cur[n] = exp
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{sf.name}.", dir=str(sf.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                    json.dump(cur, tf, sort_keys=True)
+                os.replace(tmp_name, sf)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
 
 def served(now=None):
