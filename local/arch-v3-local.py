@@ -423,7 +423,14 @@ def parse_state(text, now):
         base, ver, status = parts[0], parts[1], parts[2]
         if status == "ok":
             if len(parts) == 4:
-                if not (parts[3].isascii() and parts[3].isdigit()):
+                if parts[3] == "checked":
+                    pass
+                elif parts[3].isascii() and parts[3].isdigit():
+                    outdated[base] = (ver, int(parts[3]))
+                else:
+                    return None
+            elif len(parts) == 5:
+                if not (parts[3].isascii() and parts[3].isdigit()) or parts[4] != "checked":
                     return None
                 outdated[base] = (ver, int(parts[3]))
             elif len(parts) != 3:

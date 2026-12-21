@@ -11,6 +11,8 @@
 #   prunes once > 7d, dropped from packages.txt, gone from Arch, or shipped by CachyOS.
 # - Failure timeout: skips pkgbases in active timeout (NOW < timeout_until) and prunes
 #   any lingering ok entry until the timeout expires.
+# - Checked marker: ok entries without the trailing 'checked' marker are scheduled for
+#   a one-time rebuild (keeping the old build served until replaced).
 set -euo pipefail
 
 ARCH_SYNC_DIR=${ARCH_SYNC_DIR:-/var/lib/pacman/sync}
@@ -182,7 +184,7 @@ else
   esac
 fi
 
-declare -A ok=() outdated=() failed=() fdate=() timeout_until=() seen_timeout=()
+declare -A ok=() outdated=() checked=() failed=() fdate=() timeout_until=() seen_timeout=()
 state_generated=""
 grace_expired=0
 while IFS= read -r line || [ -n "$line" ]; do
@@ -220,7 +222,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     echo "ERROR: malformed timeout line in state.txt: $line" >&2; exit 1
   fi
   [[ $line == \#* ]] && continue
-  read -r b v s d extra <<<"$line"
+  read -r b v s d m extra <<<"$line"
   if [ -z "${b:-}" ] || [ -z "${v:-}" ] || [ -z "${s:-}" ] || [ -n "${extra:-}" ]; then
     echo "ERROR: malformed state.txt line: $line" >&2; exit 1
   fi
@@ -228,11 +230,24 @@ while IFS= read -r line || [ -n "$line" ]; do
   [[ $v =~ ^[A-Za-z0-9._+~:@-]+$ ]] || { echo "ERROR: unsafe pkgver '$v' in state.txt" >&2; exit 1; }
   if [ "$s" = ok ]; then
     ok[$b]=$v
-    if [ -n "${d:-}" ]; then
+    if [ -n "${m:-}" ]; then
       [[ $d =~ ^[0-9]+$ ]] || { echo "ERROR: invalid outdated timestamp '$d' in state.txt" >&2; exit 1; }
+      [ "$m" = checked ] || { echo "ERROR: invalid ok marker '$m' in state.txt" >&2; exit 1; }
       outdated[$b]=$d
+      checked[$b]=1
+    elif [ -n "${d:-}" ]; then
+      if [ "$d" = checked ]; then
+        checked[$b]=1
+      elif [[ $d =~ ^[0-9]+$ ]]; then
+        outdated[$b]=$d
+      else
+        echo "ERROR: invalid outdated timestamp or marker '$d' in state.txt" >&2; exit 1
+      fi
     fi
   elif [ "$s" = failed ]; then
+    if [ -n "${m:-}" ]; then
+      echo "ERROR: malformed state.txt line: $line" >&2; exit 1
+    fi
     failed[$b]=$v
     if [ -n "${d:-}" ]; then
       [[ $d =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "ERROR: invalid failed date '$d' in state.txt" >&2; exit 1; }
@@ -303,10 +318,10 @@ for b in "${want[@]}"; do
 
   if [ "${ok[$b]:-}" = "$v" ]; then
     if [ -n "${outdated[$b]:-}" ]; then outdated_changed=1; fi
-    continue
-  fi
-
-  if [ -n "${ok[$b]:-}" ]; then
+    if [ -n "${checked[$b]:-}" ]; then
+      continue
+    fi
+  elif [ -n "${ok[$b]:-}" ]; then
     since=${outdated[$b]:-}
     if [ -z "$since" ] || (( since > NOW )); then
       since=$NOW
