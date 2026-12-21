@@ -9,9 +9,11 @@ import json
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     from tests import test_arch_v3 as _base
@@ -428,9 +430,9 @@ class TestPipelineEndToEnd(unittest.TestCase):
         self.assertEqual(h.db_names("files"), ["alpha", "eppkg", "split-bin", "split-lib"])
         state = h.state_text()
         self.assertIn(f"# generated {t0}\n", state)
-        self.assertIn("alpha 1.0-1 ok\n", state)
-        self.assertIn("eppkg 1:2.0-1 ok\n", state)
-        self.assertIn("splitbase 3.0-1 ok\n", state)
+        self.assertIn("alpha 1.0-1 ok checked\n", state)
+        self.assertIn("eppkg 1:2.0-1 ok checked\n", state)
+        self.assertIn("splitbase 3.0-1 ok checked\n", state)
         self.assertEqual(h.failures_text(), "")
         self.assertEqual((h.rel_dir / "state.txt.sig").read_bytes(), _base.mock_sig(state.encode("utf-8")))
 
@@ -473,9 +475,9 @@ class TestPipelineEndToEnd(unittest.TestCase):
         # Old ok build kept in db; state records both ok+outdated_since and failed.
         self.assertEqual(h.db_names("db"), ["alpha", "beta"])
         state1 = h.state_text()
-        self.assertIn(f"alpha 1.0-1 ok {t0}\n", state1)
+        self.assertIn(f"alpha 1.0-1 ok {t0} checked\n", state1)
         self.assertIn("alpha 2.0-1 failed 2026-12-13\n", state1)
-        self.assertIn("beta 1.0-1 ok\n", state1)
+        self.assertIn("beta 1.0-1 ok checked\n", state1)
         self.assertEqual(h.failures_text(), "alpha 2.0-1 new\n")
 
         # Cycle 2 (Day 0 + 1h, scheduled): same-day failure skipped, no build, no state change.
@@ -491,7 +493,7 @@ class TestPipelineEndToEnd(unittest.TestCase):
         self.assertNotEqual(c3["build_results"]["alpha"].returncode, 0)
         self.assertEqual(c3["publish_res"].returncode, 0, c3["publish_res"].stderr)
         state3 = h.state_text()
-        self.assertIn(f"alpha 1.0-1 ok {t0}\n", state3)
+        self.assertIn(f"alpha 1.0-1 ok {t0} checked\n", state3)
         self.assertIn("alpha 2.0-1 failed 2026-12-14\n", state3)
         self.assertEqual(h.failures_text(), "alpha 2.0-1 known\n")
         self.assertEqual(h.db_names("db"), ["alpha", "beta"])
@@ -503,7 +505,7 @@ class TestPipelineEndToEnd(unittest.TestCase):
         self.assertEqual(c4["build_results"]["alpha"].returncode, 0, c4["build_results"]["alpha"].stderr)
         self.assertEqual(c4["publish_res"].returncode, 0, c4["publish_res"].stderr)
         state4 = h.state_text()
-        self.assertIn("alpha 2.0-1 ok\n", state4)
+        self.assertIn("alpha 2.0-1 ok checked\n", state4)
         self.assertNotIn("alpha 1.0-1", state4)
         self.assertNotIn("alpha 2.0-1 failed", state4)
         self.assertIn(f"# grace alpha-1.0-1.0-x86_64.pkg.tar.zst {t2 + 86400}\n", state4)
@@ -540,7 +542,7 @@ class TestPipelineEndToEnd(unittest.TestCase):
         self.assertEqual(c2["publish_res"].returncode, 0, c2["publish_res"].stderr)
         state2 = h.state_text()
         non_comment = [ln for ln in state2.splitlines() if ln and not ln.startswith("#")]
-        self.assertEqual(non_comment, ["alpha 1.0-1 ok"])
+        self.assertEqual(non_comment, ["alpha 1.0-1 ok checked"])
         self.assertNotIn("alpha 1.0-1 failed", state2)
         self.assertNotIn("# timeout alpha", state2)
         self.assertEqual(h.db_names("db"), ["alpha"])
@@ -567,7 +569,7 @@ class TestPipelineEndToEnd(unittest.TestCase):
         )
         fail_specs = {"alpha": {"ver": "2.0", "rel": "1", "subpkgs": [{"name": "alpha"}], "fail_check": True}}
         self.assertEqual(h.run_cycle(now=t0, today="2026-12-13", specs=fail_specs)["publish_res"].returncode, 0)
-        self.assertIn(f"alpha 1.0-1 ok {t0}\n", h.state_text())
+        self.assertIn(f"alpha 1.0-1 ok {t0} checked\n", h.state_text())
 
         # Day 5: Arch bumps alpha again to 2.1-1; outdated_since stays t0.
         h.set_arch_dbs(
@@ -578,7 +580,7 @@ class TestPipelineEndToEnd(unittest.TestCase):
         c5 = h.run_cycle(now=t0 + 5 * 86400, today="2026-12-18", specs=fail_specs_21)
         self.assertEqual(json.loads(c5["plan_out"]["stale"]), [])
         self.assertEqual(json.loads(c5["plan_out"]["outdated"]), {"alpha": t0})
-        self.assertIn(f"alpha 1.0-1 ok {t0}\n", h.state_text())
+        self.assertIn(f"alpha 1.0-1 ok {t0} checked\n", h.state_text())
 
         # Exact 7 days (t0 + 604800): still kept in db.
         c7 = h.run_cycle(now=t0 + _base.SEVEN_DAYS, today="2026-12-20", specs=fail_specs_21)
@@ -661,7 +663,7 @@ class TestPipelineEndToEnd(unittest.TestCase):
         self.assertEqual(h.db_names("db"), ["keeppkg"])
         self.assertEqual(h.db_names("files"), ["keeppkg"])
         state2 = h.state_text()
-        self.assertIn("keeppkg 1.0-1 ok\n", state2)
+        self.assertIn("keeppkg 1.0-1 ok checked\n", state2)
         for gone in ("cachyadopted", "droppedfail", "gonearch", "uninstalled"):
             self.assertNotIn(f"{gone} ", state2)
             self.assertFalse((h.rel_dir / f"{gone}-1.0-1.0-x86_64.pkg.tar.zst").exists())
@@ -695,8 +697,8 @@ class TestPipelineEndToEnd(unittest.TestCase):
         self.assertTrue((h.rel_dir / "nocheckpkg-2.0-1.0-x86_64.pkg.tar.zst").is_file())
         self.assertEqual(h.db_names("db"), ["nocheckpkg", "ptpkg"])
         state = h.state_text()
-        self.assertIn("ptpkg 1.0-1.1 ok\n", state)
-        self.assertIn("nocheckpkg 2.0-1 ok\n", state)
+        self.assertIn("ptpkg 1.0-1.1 ok checked\n", state)
+        self.assertIn("nocheckpkg 2.0-1 ok checked\n", state)
         self.assertEqual(h.failures_text(), "")
 
     def test_e2e_timeout_three_failing_days_removes_from_repo(self):
@@ -744,7 +746,7 @@ class TestPipelineEndToEnd(unittest.TestCase):
         self.assertEqual(h.db_names("db"), ["alpha-bin", "alpha-lib", "beta"])
         st1 = h.state_text()
         self.assertIn("# timeout alpha 1 0 0\n", st1)
-        self.assertIn(f"alpha 1.0-1 ok {t_d1}\n", st1)
+        self.assertIn(f"alpha 1.0-1 ok {t_d1} checked\n", st1)
         self.assertIn("alpha 2.0-1 failed 2026-12-01\n", st1)
         self.assertEqual(h.failures_text(), "alpha 2.0-1 new\n")
 
@@ -763,7 +765,7 @@ class TestPipelineEndToEnd(unittest.TestCase):
         self.assertEqual(h.db_names("db"), ["alpha-bin", "alpha-lib", "beta"])
         st2 = h.state_text()
         self.assertIn("# timeout alpha 2 0 0\n", st2)
-        self.assertIn(f"alpha 1.0-1 ok {t_d1}\n", st2)
+        self.assertIn(f"alpha 1.0-1 ok {t_d1} checked\n", st2)
         self.assertIn("alpha 2.0-1 failed 2026-12-02\n", st2)
         self.assertEqual(h.failures_text(), "alpha 2.0-1 known\n")
 
@@ -866,8 +868,8 @@ class TestPipelineEndToEnd(unittest.TestCase):
         self.assertTrue((h.rel_dir / "alpha-2.0-1.0-x86_64.pkg.tar.zst").is_file())
         self.assertTrue((h.rel_dir / "alpha-2.0-1.0-x86_64.pkg.tar.zst.sig").is_file())
         st_ok = h.state_text()
-        self.assertIn("alpha 2.0-1 ok\n", st_ok)
-        self.assertIn("beta 1.0-1 ok\n", st_ok)
+        self.assertIn("alpha 2.0-1 ok checked\n", st_ok)
+        self.assertIn("beta 1.0-1 ok checked\n", st_ok)
         self.assertNotIn("alpha 2.0-1 failed", st_ok)
         self.assertNotIn("# timeout alpha", st_ok)
         self.assertEqual(h.failures_text(), "")
@@ -923,7 +925,7 @@ class TestPipelineEndToEnd(unittest.TestCase):
         self.assertEqual(h.db_names("db"), ["alpha", "beta"])
         self.assertEqual(h.db_names("files"), ["alpha", "beta"])
         st_ok = h.state_text()
-        self.assertIn("alpha 2.0-1 ok\n", st_ok)
+        self.assertIn("alpha 2.0-1 ok checked\n", st_ok)
         self.assertNotIn("# timeout alpha", st_ok)
         self.assertNotIn("alpha 2.0-1 failed", st_ok)
         self.assertEqual(h.failures_text(), "")
@@ -956,6 +958,213 @@ class TestPipelineEndToEnd(unittest.TestCase):
         self.assertNotIn("alpha 2.0-1 ok", st_post)
         self.assertEqual(h.db_names("db"), ["beta"])
         self.assertEqual(h.db_names("files"), ["beta"])
+
+    def _seed_signed_release(self, h: _PipelineHarness, assets: dict):
+        for name, data in assets.items():
+            (h.rel_dir / name).write_bytes(data)
+            (h.rel_dir / f"{name}.sig").write_bytes(_base.mock_sig(data))
+
+    def test_e2e_unmarked_ok_rebuilt_once_then_marked_checked(self):
+        h = _PipelineHarness(self.root)
+        h.set_arch_dbs(
+            core_entries=[{"name": "alpha", "ver": "1.0-1"}],
+            extra_entries=[{"name": "beta", "ver": "1.0-1"}],
+        )
+        h.set_packages(["alpha", "beta"])
+        t0 = _base.utc_epoch(2026, 12, 13, 12)
+        old_alpha = _base.make_pkg_tar(
+            "alpha", "alpha", "1.0-1.0",
+            buildenv=("!distcc", "color", "!ccache", "!check", "!sign"),
+        )
+        beta_pkg = _base.make_pkg_tar("beta", "beta", "1.0-1.0")
+        entries = [
+            {"name": "alpha", "base": "alpha", "ver": "1.0-1.0", "filename": "alpha-1.0-1.0-x86_64.pkg.tar.zst"},
+            {"name": "beta", "base": "beta", "ver": "1.0-1.0", "filename": "beta-1.0-1.0-x86_64.pkg.tar.zst"},
+        ]
+        self._seed_signed_release(h, {
+            "arch-v3.db": _base.make_db_tar(entries),
+            "arch-v3.files": _base.make_db_tar(entries, include_files=True),
+            "alpha-1.0-1.0-x86_64.pkg.tar.zst": old_alpha,
+            "beta-1.0-1.0-x86_64.pkg.tar.zst": beta_pkg,
+            "state.txt": f"# generated {t0}\nalpha 1.0-1 ok\nbeta 1.0-1 ok checked\n".encode("utf-8"),
+        })
+
+        specs = {
+            "alpha": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "alpha"}]},
+            "beta": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "beta"}]},
+        }
+        # Cycle 1: unmarked alpha is planned once (checked beta is skipped), rebuilt with check(), and marked checked.
+        c1 = h.run_cycle(now=t0 + 60, today=_utc_day(t0 + 60), specs=specs)
+        self.assertEqual(c1["plan_res"].returncode, 0, c1["plan_res"].stderr)
+        self.assertEqual(json.loads(c1["plan_out"]["need"]), [{"base": "alpha", "ver": "1.0-1", "tag": "1.0-1"}])
+        self.assertEqual(json.loads(c1["plan_out"]["stale"]), [])
+        self.assertEqual(c1["build_results"]["alpha"].returncode, 0, c1["build_results"]["alpha"].stderr)
+        self.assertEqual(c1["publish_res"].returncode, 0, c1["publish_res"].stderr)
+
+        new_alpha_path = h.rel_dir / "alpha-1.0-1.0-x86_64.pkg.tar.zst"
+        self.assertNotEqual(new_alpha_path.read_bytes(), old_alpha)
+        with tarfile.open(new_alpha_path, "r:*") as tf:
+            bi_member = tf.extractfile(".BUILDINFO")
+            self.assertIsNotNone(bi_member)
+            assert bi_member is not None
+            bi_text = bi_member.read().decode("utf-8")
+        self.assertIn("buildenv = check\n", bi_text)
+        self.assertNotIn("buildenv = !check\n", bi_text)
+        self.assertEqual(h.db_names("db"), ["alpha", "beta"])
+        self.assertEqual(h.db_names("files"), ["alpha", "beta"])
+        st1 = h.state_text()
+        self.assertIn("alpha 1.0-1 ok checked\n", st1)
+        self.assertIn("beta 1.0-1 ok checked\n", st1)
+        self.assertNotIn("# grace alpha", st1)
+        self.assertEqual(h.failures_text(), "")
+
+        # Cycle 2: alpha now carries the checked marker and is no longer planned.
+        c2 = h.run_cycle(now=t0 + 3600, today=_utc_day(t0 + 3600), specs=specs)
+        self.assertEqual(c2["plan_res"].returncode, 0, c2["plan_res"].stderr)
+        self.assertEqual(json.loads(c2["plan_out"]["need"]), [])
+        self.assertEqual(c2["plan_out"]["sync_state"], "false")
+        self.assertEqual(c2["build_results"], {})
+        self.assertIsNone(c2["prune_res"])
+        self.assertIsNone(c2["publish_res"])
+        self.assertEqual(h.gh_events(), [])
+
+    def test_e2e_unmarked_ok_rebuild_check_failure_keeps_old_build_served(self):
+        h = _PipelineHarness(self.root)
+        h.set_arch_dbs(
+            core_entries=[{"name": "alpha", "ver": "1.0-1"}],
+            extra_entries=[{"name": "beta", "ver": "1.0-1"}],
+        )
+        h.set_packages(["alpha", "beta"])
+        t0 = _base.utc_epoch(2026, 12, 13, 12)
+        old_alpha = _base.make_pkg_tar(
+            "alpha", "alpha", "1.0-1.0",
+            buildenv=("!distcc", "color", "!ccache", "!check", "!sign"),
+        )
+        beta_pkg = _base.make_pkg_tar("beta", "beta", "1.0-1.0")
+        entries = [
+            {"name": "alpha", "base": "alpha", "ver": "1.0-1.0", "filename": "alpha-1.0-1.0-x86_64.pkg.tar.zst"},
+            {"name": "beta", "base": "beta", "ver": "1.0-1.0", "filename": "beta-1.0-1.0-x86_64.pkg.tar.zst"},
+        ]
+        self._seed_signed_release(h, {
+            "arch-v3.db": _base.make_db_tar(entries),
+            "arch-v3.files": _base.make_db_tar(entries, include_files=True),
+            "alpha-1.0-1.0-x86_64.pkg.tar.zst": old_alpha,
+            "beta-1.0-1.0-x86_64.pkg.tar.zst": beta_pkg,
+            "state.txt": f"# generated {t0}\nalpha 1.0-1 ok\nbeta 1.0-1 ok checked\n".encode("utf-8"),
+        })
+
+        fail_specs = {
+            "alpha": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "alpha"}], "fail_check": True},
+            "beta": {"ver": "1.0", "rel": "1", "subpkgs": [{"name": "beta"}]},
+        }
+        # Cycle 1: check() fails on the rebuild -> old alpha package stays published and untouched.
+        c1 = h.run_cycle(now=t0 + 60, today=_utc_day(t0 + 60), specs=fail_specs)
+        self.assertEqual(c1["plan_res"].returncode, 0, c1["plan_res"].stderr)
+        self.assertEqual([x["base"] for x in json.loads(c1["plan_out"]["need"])], ["alpha"])
+        self.assertEqual(json.loads(c1["plan_out"]["stale"]), [])
+        self.assertEqual(json.loads(c1["plan_out"]["drop"]), [])
+        self.assertNotEqual(c1["build_results"]["alpha"].returncode, 0)
+        self.assertEqual(c1["publish_res"].returncode, 0, c1["publish_res"].stderr)
+
+        self.assertEqual(h.db_names("db"), ["alpha", "beta"])
+        self.assertEqual(h.db_names("files"), ["alpha", "beta"])
+        self.assertEqual((h.rel_dir / "alpha-1.0-1.0-x86_64.pkg.tar.zst").read_bytes(), old_alpha)
+        self.assertEqual((h.rel_dir / "alpha-1.0-1.0-x86_64.pkg.tar.zst.sig").read_bytes(), _base.mock_sig(old_alpha))
+        st1 = h.state_text()
+        self.assertIn("alpha 1.0-1 ok\n", st1)
+        self.assertNotIn("alpha 1.0-1 ok checked", st1)
+        self.assertIn("alpha 1.0-1 failed 2026-12-13\n", st1)
+        self.assertIn("# timeout alpha 1 0 0\n", st1)
+        self.assertIn("beta 1.0-1 ok checked\n", st1)
+        self.assertEqual(h.failures_text(), "alpha 1.0-1 new\n")
+
+        # Client-side local filter continues serving the old alpha build after the failed check() rebuild.
+        mod = _base.load_local_module()
+        local_cache = self.root / "local_cache"
+        local_sync = self.root / "local_sync"
+        local_cache.mkdir()
+        local_sync.mkdir()
+        mod.CACHE = local_cache
+        mod.SYNC = local_sync
+        for repo in mod.CACHYOS_REPOS:
+            (local_sync / f"{repo}.db").write_bytes(_base.make_db_tar([{"name": f"only-{repo}", "ver": "1.0-1"}]))
+        remote = {
+            mod.ARCH.format("core"): (h.arch_dir / "core.db").read_bytes(),
+            mod.ARCH.format("extra"): (h.arch_dir / "extra.db").read_bytes(),
+            mod.GH + "arch-v3.db": (h.rel_dir / "arch-v3.db").read_bytes(),
+            mod.GH + "arch-v3.db.sig": (h.rel_dir / "arch-v3.db.sig").read_bytes(),
+            mod.GH + "state.txt": (h.rel_dir / "state.txt").read_bytes(),
+            mod.GH + "state.txt.sig": (h.rel_dir / "state.txt.sig").read_bytes(),
+        }
+
+        def fake_fetch(url, cache=None):
+            val = remote[url]
+            if cache:
+                (local_cache / cache).write_bytes(val)
+            return val
+
+        with mock.patch.object(mod, "fetch", side_effect=fake_fetch), \
+             mock.patch.object(mod, "verify", side_effect=lambda d, s: s == _base.mock_sig(d)), \
+             mock.patch.object(mod, "log", lambda _msg: None):
+            self.assertEqual(_base.db_pkg_names(mod.build("db", now=t0 + 60)), ["alpha", "beta"])
+
+        # Same-day scheduled cycle skips alpha without dropping the old build.
+        c2 = h.run_cycle(now=t0 + 3600, today=_utc_day(t0 + 3600), specs=fail_specs, retry="")
+        self.assertEqual(c2["plan_res"].returncode, 0, c2["plan_res"].stderr)
+        self.assertEqual(json.loads(c2["plan_out"]["need"]), [])
+        self.assertEqual(json.loads(c2["plan_out"]["stale"]), [])
+        self.assertEqual(c2["plan_out"]["sync_state"], "false")
+        self.assertEqual(h.db_names("db"), ["alpha", "beta"])
+
+    def test_e2e_nocheck_opt_out_gets_checked_marker_and_does_not_loop(self):
+        h = _PipelineHarness(self.root)
+        h.set_arch_dbs(
+            core_entries=[{"name": "nocheckpkg", "ver": "2.0-1"}],
+            extra_entries=[{"name": "placeholder", "ver": "1.0-1"}],
+        )
+        h.set_packages(["nocheckpkg"])
+        h.set_buildopts("nocheckpkg\tnocheck\tupstream test suite requires hardware GPU\n")
+        specs = {
+            "nocheckpkg": {"ver": "2.0", "rel": "1", "subpkgs": [{"name": "nocheckpkg"}], "fail_check": True},
+        }
+        t0 = _base.utc_epoch(2026, 12, 13, 12)
+
+        # Cycle 1: built with --nocheck, audited against buildopts.conf, published with checked marker.
+        c1 = h.run_cycle(now=t0, today=_utc_day(t0), specs=specs)
+        self.assertEqual(c1["plan_res"].returncode, 0, c1["plan_res"].stderr)
+        self.assertEqual([x["base"] for x in json.loads(c1["plan_out"]["need"])], ["nocheckpkg"])
+        self.assertEqual(c1["build_results"]["nocheckpkg"].returncode, 0, c1["build_results"]["nocheckpkg"].stderr)
+        self.assertEqual(c1["publish_res"].returncode, 0, c1["publish_res"].stderr)
+        self.assertEqual(h.db_names("db"), ["nocheckpkg"])
+        self.assertIn("nocheckpkg 2.0-1 ok checked\n", h.state_text())
+        self.assertEqual(h.failures_text(), "")
+
+        # Cycle 2 (1h later): no-op, not scheduled again.
+        c2 = h.run_cycle(now=t0 + 3600, today=_utc_day(t0 + 3600), specs=specs)
+        self.assertEqual(c2["plan_res"].returncode, 0, c2["plan_res"].stderr)
+        self.assertEqual(json.loads(c2["plan_out"]["need"]), [])
+        self.assertEqual(c2["plan_out"]["sync_state"], "false")
+        self.assertEqual(c2["build_results"], {})
+        self.assertIsNone(c2["publish_res"])
+        self.assertEqual(h.gh_events(), [])
+
+        # Cycle 3 (next day + RETRY=1): heartbeat refreshes state.txt, preserves checked marker, still no rebuild.
+        t1 = t0 + 86400
+        c3 = h.run_cycle(now=t1, today=_utc_day(t1), specs=specs, retry="1")
+        self.assertEqual(c3["plan_res"].returncode, 0, c3["plan_res"].stderr)
+        self.assertEqual(json.loads(c3["plan_out"]["need"]), [])
+        self.assertEqual(c3["plan_out"]["sync_state"], "true")
+        self.assertEqual(c3["prune_res"].returncode, 0, c3["prune_res"].stderr)
+        self.assertEqual(c3["build_results"], {})
+        self.assertIsNone(c3["publish_res"])
+        self.assertIn("nocheckpkg 2.0-1 ok checked\n", h.state_text())
+
+        # Cycle 4 (1h after heartbeat): complete no-op.
+        c4 = h.run_cycle(now=t1 + 3600, today=_utc_day(t1 + 3600), specs=specs)
+        self.assertEqual(c4["plan_res"].returncode, 0, c4["plan_res"].stderr)
+        self.assertEqual(json.loads(c4["plan_out"]["need"]), [])
+        self.assertEqual(c4["plan_out"]["sync_state"], "false")
+        self.assertEqual(h.gh_events(), [])
 
 
 if __name__ == "__main__":

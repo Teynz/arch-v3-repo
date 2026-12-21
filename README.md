@@ -16,6 +16,7 @@ Personal pacman repository: official Arch Linux packages rebuilt with `-march=x8
 | `keepalive` job | every run | Empty commit after 40 days without activity (GitHub disables cron workflows after 60 days) |
 
 Split packages (e.g. `systemd`, `systemd-libs`) are always built, published and removed together (per pkgbase).
+Published `ok` entries in `state.txt` (`<pkgbase> <arch-version> ok [outdated_since] checked`) carry a `checked` marker once built and verified under the `check()` gate. Older unmarked `ok` entries (pre-`check()` builds) are scheduled by `plan.sh` for a one-time rebuild while the old build stays served until replaced (if the rebuild's `check()` fails, the old build is kept under the existing failure/timeout policy). Packages with an explicit, documented `nocheck <reason>` opt-out in `buildopts.conf` also receive the `checked` marker once `publish.sh` verifies `.BUILDINFO` against `buildopts.conf`, so they are not rebuilt endlessly.
 
 ## Use (pacman.conf, place after the CachyOS repos, before `[core]`)
 

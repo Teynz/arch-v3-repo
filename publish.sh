@@ -4,7 +4,7 @@
 #   # generated <utc-epoch>
 #   # grace <asset> <delete-after-utc-epoch>
 #   # timeout <pkgbase> <streak> <rounds> <until-utc-epoch>
-#   <pkgbase> <arch-version> ok [<outdated-since-utc-epoch>]
+#   <pkgbase> <arch-version> ok [<outdated-since-utc-epoch>] [checked]
 #   <pkgbase> <arch-version> failed <YYYY-MM-DD>
 # 1. PRUNE=1: removes pkgbases in $STALE from db + ok state, removes $DROP from all state,
 #    persists $OUTDATED timestamps, refreshes signed state.txt, and deletes expired grace assets.
@@ -140,14 +140,14 @@ fetch() {   # 0 = downloaded, 1 = asset absent, download error = abort
 if fetch state.txt; then
   if fetch state.txt.sig; then
     verify_sig state.txt.sig state.txt || { echo "ERROR: state.txt signature invalid" >&2; exit 1; }
-  elif grep -Eq '^# (generated|grace|timeout)( |$)| ok [0-9]+' state.txt; then
+  elif grep -Eq '^#[[:space:]]+(generated|grace|timeout)([[:space:]]|$)|[[:space:]]ok[[:space:]]+([0-9]+|checked)([[:space:]]|$)' state.txt; then
     echo "ERROR: missing state.txt.sig for signed-format state.txt" >&2; exit 1
   fi
 else
   : > state.txt
 fi
 
-declare -A prev_ok=() prev_outdated=() prev_fail=() prev_fdate=() had_fail=() grace=()
+declare -A prev_ok=() prev_outdated=() prev_checked=() prev_fail=() prev_fdate=() had_fail=() grace=()
 declare -A prev_streak=() prev_rounds=() prev_until=() seen_timeout=()
 state_generated=""
 while IFS= read -r line || [ -n "$line" ]; do
@@ -184,7 +184,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     echo "ERROR: malformed timeout line in state.txt: $line" >&2; exit 1
   fi
   [[ $line == \#* ]] && continue
-  read -r b v s d extra <<<"$line"
+  read -r b v s d m extra <<<"$line"
   if [ -z "${b:-}" ] || [ -z "${v:-}" ] || [ -z "${s:-}" ] || [ -n "${extra:-}" ]; then
     echo "ERROR: malformed state.txt line: $line" >&2; exit 1
   fi
@@ -192,11 +192,24 @@ while IFS= read -r line || [ -n "$line" ]; do
   [[ $v =~ ^[A-Za-z0-9._+~:@-]+$ ]] || { echo "ERROR: unsafe pkgver '$v' in state.txt" >&2; exit 1; }
   if [ "$s" = ok ]; then
     prev_ok[$b]=$v
-    if [ -n "${d:-}" ]; then
+    if [ -n "${m:-}" ]; then
       [[ $d =~ ^[0-9]+$ ]] || { echo "ERROR: invalid outdated timestamp '$d' in state.txt" >&2; exit 1; }
+      [ "$m" = checked ] || { echo "ERROR: invalid ok marker '$m' in state.txt" >&2; exit 1; }
       prev_outdated[$b]=$d
+      prev_checked[$b]=1
+    elif [ -n "${d:-}" ]; then
+      if [ "$d" = checked ]; then
+        prev_checked[$b]=1
+      elif [[ $d =~ ^[0-9]+$ ]]; then
+        prev_outdated[$b]=$d
+      else
+        echo "ERROR: invalid outdated timestamp or marker '$d' in state.txt" >&2; exit 1
+      fi
     fi
   elif [ "$s" = failed ]; then
+    if [ -n "${m:-}" ]; then
+      echo "ERROR: malformed state.txt line: $line" >&2; exit 1
+    fi
     prev_fail[$b]=$v
     if [ -n "${d:-}" ]; then
       [[ $d =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "ERROR: invalid failed date '$d' in state.txt" >&2; exit 1; }
@@ -246,19 +259,19 @@ jq -r '.[]' <<<"$DROP" > "$tmp/drop.txt"
 while IFS= read -r b || [ -n "$b" ]; do
   [ -n "$b" ] || continue
   [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe STALE pkgbase '$b'" >&2; exit 1; }
-  unset "prev_ok[$b]" "prev_outdated[$b]"
+  unset "prev_ok[$b]" "prev_outdated[$b]" "prev_checked[$b]"
 done < "$tmp/stale.txt"
 
 while IFS= read -r b || [ -n "$b" ]; do
   [ -n "$b" ] || continue
   [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe DROP pkgbase '$b'" >&2; exit 1; }
-  unset "prev_ok[$b]" "prev_outdated[$b]" "prev_fail[$b]" "prev_fdate[$b]" "prev_streak[$b]" "prev_rounds[$b]" "prev_until[$b]"
+  unset "prev_ok[$b]" "prev_outdated[$b]" "prev_checked[$b]" "prev_fail[$b]" "prev_fdate[$b]" "prev_streak[$b]" "prev_rounds[$b]" "prev_until[$b]"
 done < "$tmp/drop.txt"
 
 for b in "${!prev_ok[@]}"; do
   t_until=${prev_until[$b]:-0}
   if (( t_until > NOW )); then
-    unset "prev_ok[$b]" "prev_outdated[$b]"
+    unset "prev_ok[$b]" "prev_outdated[$b]" "prev_checked[$b]"
     printf '%s\n' "$b" >> "$tmp/stale.txt"
   fi
 done
@@ -350,7 +363,7 @@ if [ -z "${PRUNE:-}" ]; then
     t_until=${prev_until[$b]:-0}
     if (( t_until > NOW )); then
       echo "ERROR: refusing to publish $b: in failure timeout until $t_until (now=$NOW)" >&2
-      unset "prev_ok[$b]" "prev_outdated[$b]"
+      unset "prev_ok[$b]" "prev_outdated[$b]" "prev_checked[$b]"
       replaced_bases+=("$b")
       continue
     fi
@@ -548,6 +561,7 @@ if [ -z "${PRUNE:-}" ]; then
   done
   for b in "${!succeeded_ver[@]}"; do
     prev_ok[$b]=${succeeded_ver[$b]}
+    prev_checked[$b]=1
     unset "prev_outdated[$b]" "prev_fail[$b]" "prev_fdate[$b]" "prev_streak[$b]" "prev_rounds[$b]" "prev_until[$b]"
   done
   if (( ${#failed_lines[@]} )); then
@@ -575,7 +589,7 @@ if [ -z "${PRUNE:-}" ]; then
         prev_streak[$b]=0
         prev_rounds[$b]=$new_rounds
         prev_until[$b]=$(( NOW + dur ))
-        unset "prev_ok[$b]" "prev_outdated[$b]"
+        unset "prev_ok[$b]" "prev_outdated[$b]" "prev_checked[$b]"
         replaced_bases+=("$b")
       else
         prev_streak[$b]=$new_streak
@@ -670,7 +684,7 @@ done
 
 {
   echo "# generated $NOW"
-  echo "# pkgbase arch-version ok [outdated_since] | failed YYYY-MM-DD"
+  echo "# pkgbase arch-version ok [outdated_since] [checked] | failed YYYY-MM-DD"
   if (( ${#grace_lines[@]} )); then
     printf '%s\n' "${grace_lines[@]}" | sort
   fi
@@ -679,11 +693,14 @@ done
   fi
   {
     for b in "${!prev_ok[@]}"; do
+      suffix=""
       if [ -n "${prev_outdated[$b]:-}" ]; then
-        printf '%s %s ok %s\n' "$b" "${prev_ok[$b]}" "${prev_outdated[$b]}"
-      else
-        printf '%s %s ok\n' "$b" "${prev_ok[$b]}"
+        suffix+=" ${prev_outdated[$b]}"
       fi
+      if [ -n "${prev_checked[$b]:-}" ]; then
+        suffix+=" checked"
+      fi
+      printf '%s %s ok%s\n' "$b" "${prev_ok[$b]}" "$suffix"
     done
     for b in "${!prev_fail[@]}"; do
       if [ -n "${prev_fdate[$b]:-}" ]; then
