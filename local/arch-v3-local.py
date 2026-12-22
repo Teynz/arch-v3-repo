@@ -7,10 +7,10 @@ connection (fd 3); it answers one HTTP request and exits.
 GET /arch-v3.db, /arch-v3.files
     Downloads the signed arch-v3 db from GitHub, verifies it with gpgv against the
     pinned repo key, and serves only pkgbases that no CachyOS repo ships and that are
-    either exact v3 rebuilds of the current Arch version or lag <= 7 days behind
-    official Arch per the signed, fresh state.txt. Stale (> 7 d), CachyOS-shipped,
+    exact v3 rebuilds (pkgrel N -> N.0) of the current Arch version and marked
+    "ok checked2" in the signed, fresh (<= 7 d) state.txt. Outdated, CachyOS-shipped,
     or unverified builds are omitted so pacman uses CachyOS or official [core]/[extra].
-    On any db/signature/fetch error an empty db is served (fail safe). Build demand is
+    On any db/state/signature/fetch error an empty db is served (fail safe). Build demand is
     handled outside this program: arch-v3-request-builds.path runs update-list.sh.
 GET /<package file>[.sig]
     302 redirect to the GitHub release asset, only for file names in the TTL-aged
@@ -18,6 +18,7 @@ GET /<package file>[.sig]
 Everything else: 404. Only constant https upstreams; no secrets in this file.
 """
 import base64
+import collections
 import email.utils
 import fcntl
 import http.server
@@ -55,7 +56,7 @@ MAX_DOWNLOAD = 64 << 20        # compressed
 MAX_UNPACKED = 128 << 20       # decompressed db contents (well under MemoryMax=1G)
 MAX_TAR_BYTES = MAX_UNPACKED + (64 << 20)   # cap decompressed tar stream in zstd(1) fallback
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
-MAX_LAG = 7 * 86400            # 7-day maximum lag behind official Arch
+MAX_STATE_AGE = 7 * 86400      # an older signed state.txt is not trusted
 MAX_FUTURE_SKEW = 300          # 5-minute clock skew tolerance on signed timestamps
 SERVED_TTL = 24 * 3600         # keep redirect allow-list entries for 24 h
 MEMBER_RE = re.compile(r"([A-Za-z0-9@_+][A-Za-z0-9@._+~:-]*)(?:/(desc|files))?/?")   # dir = name-[epoch:]ver-rel
@@ -274,22 +275,16 @@ def local_db(name):
 
 
 def v3_version(arch_version):
-    """Version build.sh gives our rebuild: pkgrel N -> N.0, N.M -> N.(M+1)."""
-    m = re.fullmatch(r"(.+)-(\d+)(?:\.(\d+))?", arch_version)
-    if not m:
-        return None
-    rel = f"{m[2]}.{int(m[3]) + 1}" if m[3] is not None else f"{m[2]}.0"
-    return f"{m[1]}-{rel}"
+    """Version build.sh gives our rebuild: Arch pkgrel N -> N.0; point releases N.M are not rebuilt."""
+    return f"{arch_version}.0" if re.fullmatch(r"[^-]+-[0-9]+", arch_version) else None
 
 
-def valid_v3_versions(arch_version):
-    """Allowed v3 rebuild versions: N -> N.0 (plus legacy N.1 transition), N.M -> N.(M+1)."""
-    m = re.fullmatch(r"(.+)-(\d+)(?:\.(\d+))?", arch_version)
-    if not m:
-        return ()
-    if m[3] is not None:
-        return (f"{m[1]}-{m[2]}.{int(m[3]) + 1}",)
-    return (f"{m[1]}-{m[2]}.0", f"{m[1]}-{m[2]}.1")
+def base_version(base, versions):
+    """Version plan.sh records for a pkgbase: the pkgname equal to it, else the most common (ties: lowest)."""
+    if base in versions:
+        return versions[base]
+    counts = collections.Counter(versions.values())
+    return min(counts, key=lambda v: (-counts[v], v))
 
 
 def _parse_evr(evr):
@@ -388,9 +383,13 @@ def vercmp(a, b):
 
 
 def parse_state(text, now):
-    """Parse signed state.txt. Returns {'generated': int, 'outdated': {base: (ver, since)}, 'timeouts': {base: until}} or None."""
+    """Parse signed state.txt. Returns {'published': {base: ver}, 'timeouts': {base: until}} or None.
+
+    Only "<base> <ver> ok checked2" publishes; older ok forms parse but count as not published.
+    """
     generated = None
-    outdated = {}
+    published = {}
+    seen_ok = set()
     timeouts = {}
     seen_timeout = set()
     for raw in text.splitlines():
@@ -420,31 +419,26 @@ def parse_state(text, now):
         parts = line.split()
         if len(parts) < 3 or parts[2] not in ("ok", "failed"):
             return None
-        base, ver, status = parts[0], parts[1], parts[2]
-        if status == "ok":
-            if len(parts) == 4:
-                if parts[3] == "checked":
-                    pass
-                elif parts[3].isascii() and parts[3].isdigit():
-                    outdated[base] = (ver, int(parts[3]))
-                else:
-                    return None
-            elif len(parts) == 5:
-                if not (parts[3].isascii() and parts[3].isdigit()) or parts[4] != "checked":
-                    return None
-                outdated[base] = (ver, int(parts[3]))
-            elif len(parts) != 3:
+        base, ver, status, rest = parts[0], parts[1], parts[2], parts[3:]
+        if status == "failed":
+            if rest and not (len(rest) == 1 and DATE_RE.fullmatch(rest[0])):
                 return None
-        elif len(parts) == 4:
-            if not DATE_RE.fullmatch(parts[3]):
-                return None
-        elif len(parts) != 3:
+            continue
+        if base in seen_ok:
+            return None
+        seen_ok.add(base)
+        if rest == ["checked2"]:
+            published[base] = ver
+            continue
+        if rest and rest[-1] == "checked":
+            rest = rest[:-1]
+        if rest and not (len(rest) == 1 and rest[0].isascii() and rest[0].isdigit()):
             return None
     if generated is None:
         return None
-    if now - generated > MAX_LAG or generated - now > MAX_FUTURE_SKEW:
+    if now - generated > MAX_STATE_AGE or generated - now > MAX_FUTURE_SKEW:
         return None
-    return {"generated": generated, "outdated": outdated, "timeouts": timeouts}
+    return {"published": published, "timeouts": timeouts}
 
 
 def upstream(kind):
@@ -456,28 +450,21 @@ def upstream(kind):
 
 
 def upstream_state(now):
-    """Verified, fresh state.txt from GitHub, or None (fall back to strict exact-match mode)."""
-    try:
-        data = fetch(GH + "state.txt")
-        sig = fetch(GH + "state.txt.sig")
-        if not verify(data, sig):
-            log(f"state.txt: signature invalid or not by {FPR} - strict mode")
-            return None
-        st = parse_state(data.decode("utf-8"), now)
-        if st is None:
-            log("state.txt: missing/stale/invalid timestamp or format - strict mode")
-        return st
-    except Exception as ex:
-        log(f"state.txt: ERROR {type(ex).__name__}: {ex} - strict mode")
-        return None
+    """Verified, fresh state.txt from GitHub; raises otherwise (-> empty db)."""
+    data = fetch(GH + "state.txt")
+    if not verify(data, fetch(GH + "state.txt.sig")):
+        raise ValueError(f"state.txt: signature invalid or not by {FPR}")
+    st = parse_state(data.decode("utf-8"), now)
+    if st is None:
+        raise ValueError("state.txt: missing/stale/invalid timestamp or format")
+    return st
 
 
 def keep_set(v3db, now=None):
-    """dirnames of entries allowed by Rules 1-3 (pkgbase-atomic, fail-safe)."""
+    """dirnames of the entries pacman may see (pkgbase-atomic, fail-safe)."""
     if now is None:
         now = time.time()
     arch_ver = {}
-    arch_base = {}
     arch_base_names = {}
     for r in ("core", "extra"):
         raw = fetch(ARCH.format(r), cache=f"arch-{r}.db")
@@ -488,7 +475,6 @@ def keep_set(v3db, now=None):
         for name, (ver, base) in entries.items():
             if name not in arch_ver:
                 arch_ver[name] = ver
-                arch_base[name] = base
                 arch_base_names.setdefault(base, set()).add(name)
 
     local = {**local_db("core"), **local_db("extra")}   # what pacman synced last time
@@ -515,8 +501,7 @@ def keep_set(v3db, now=None):
         base = field(e, "BASE") or name or d
         by_base.setdefault(base, []).append((d, e))
 
-    state_loaded = False
-    state = None
+    state = upstream_state(now)
     keep = set()
     for base, items in by_base.items():
         names = [field(e, "NAME") for _, e in items]
@@ -529,52 +514,17 @@ def keep_set(v3db, now=None):
         # Pkgbase-atomic: arch-v3 must provide the exact subpackage set Arch ships for this base.
         if base not in arch_base_names or len(names) != len(set(names)) or set(names) != arch_base_names[base]:
             continue
-        if not state_loaded:
-            state = upstream_state(now)
-            state_loaded = True
-        if state is not None and state["timeouts"].get(base, 0) > now:
+        if state["timeouts"].get(base, 0) > now:
             continue
-
-        all_exact = True
-        all_lagged_or_exact = True
-        for name, ver in zip(names, vers):
-            av = arch_ver.get(name)
-            if not av or arch_base.get(name) != base:
-                all_exact = all_lagged_or_exact = False
-                break
-            lv = local.get(name)
-            eff_av = lv if (lv and lv != av and vercmp(lv, av) > 0) else av
-            if ver in valid_v3_versions(eff_av):
-                continue
-            all_exact = False
-            if vercmp(ver, eff_av) >= 0:
-                all_lagged_or_exact = False
-                break
-
-        if all_exact:
-            keep.update(d for d, _ in items)
+        # Current Arch version per subpackage; a newer one in the local sync dbs beats a lagging CDN.
+        cur = {}
+        for name in names:
+            av, lv = arch_ver[name], local.get(name)
+            cur[name] = lv if (lv and vercmp(lv, av) > 0) else av
+        # Zero lag: state.txt and every subpackage must be the exact rebuild of current Arch.
+        if state["published"].get(base) != base_version(base, cur):
             continue
-
-        if not all_lagged_or_exact:
-            continue
-        if state is None:
-            continue
-
-        info = state["outdated"].get(base)
-        if info is None:
-            continue
-        ok_ver, outdated_since = info
-        exp_ok_v3s = valid_v3_versions(ok_ver)
-        if not exp_ok_v3s:
-            continue
-        if base in names:
-            if vers[names.index(base)] not in exp_ok_v3s:
-                continue
-        elif not any(v in exp_ok_v3s for v in vers):
-            continue
-        if outdated_since - now > MAX_FUTURE_SKEW:
-            continue
-        if now - outdated_since <= MAX_LAG:
+        if all(ver == v3_version(cur[name]) for name, ver in zip(names, vers)):
             keep.update(d for d, _ in items)
 
     return keep

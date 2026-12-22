@@ -1,0 +1,11 @@
+# Report-only: never runs a transaction (--apply is manual). Install to /etc/pacman.d/hooks/.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = *
+
+[Action]
+Description = Checking for withdrawn arch-v3 builds...
+When = PostTransaction
+Exec = /usr/local/lib/arch-v3-local/arch-v3-revert

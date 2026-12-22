@@ -63,6 +63,10 @@ class TestRedirectScenarios(unittest.TestCase):
         self.remote[self.mod.ARCH.format("core")] = _base.make_db_tar(core_entries)
         self.remote[self.mod.ARCH.format("extra")] = _base.make_db_tar(extra_entries)
 
+    def _set_state(self, now, *published):
+        lines = [f"# generated {now}", *(f"{p} ok checked2" for p in published)]
+        self._set_signed("state.txt", ("\n".join(lines) + "\n").encode("utf-8"))
+
     def _set_cachy(self, overrides=None, extra_dbs=None):
         defaults = {
             "cachyos-v3": [{"name": "cachy-v3-only", "ver": "1.0-1"}],
@@ -115,6 +119,8 @@ class TestRedirectScenarios(unittest.TestCase):
         ]
         self._set_signed("arch-v3.db", _base.make_db_tar(v3))
         self._set_signed("arch-v3.files", _base.make_db_tar(v3, include_files=True))
+        self._set_state(t0, "in-v3 1.0-1", "in-core-v3 1.0-1", "in-base 1.0-1", "in-extra-glob 1.0-1",
+                        "spl 1.0-1", "arch-v3-only 2.0-1")
 
         with mock.patch.object(self.mod.time, "time", return_value=t0):
             st, _, body = _base.send_http_request(self.mod, "GET", "/arch-v3.db")
@@ -143,75 +149,26 @@ class TestRedirectScenarios(unittest.TestCase):
                 st, _, _ = _base.send_http_request(self.mod, "GET", f"/{blocked}")
                 self.assertEqual(st, 404, blocked)
 
-    def test_stale_over_7_days_falls_back_to_arch(self):
+    def test_outdated_or_stale_state_falls_back_to_arch(self):
         t0 = 1_700_000_000
         self._set_cachy()
         self._set_arch(
             core_entries=[{"name": "fresh", "ver": "1.0-1"}],
-            extra_entries=[
-                {"name": "lagged", "ver": "2.0-1"},
-                {"name": "future-skew", "ver": "2.0-1"},
-            ],
+            extra_entries=[{"name": "outdated", "ver": "2.0-1"}],
         )
-        v3 = [
+        self._set_signed("arch-v3.db", _base.make_db_tar([
             {"name": "fresh", "ver": "1.0-1.0"},
-            {"name": "lagged", "ver": "1.0-1.0"},
-            {"name": "future-skew", "ver": "1.0-1.0"},
-        ]
-        self._set_signed("arch-v3.db", _base.make_db_tar(v3))
-
-        # Day 6: lagged <= 7d is served and redirects; future-skew (> MAX_FUTURE_SKEW) falls back to Arch.
-        t6 = t0 + 6 * 86400
-        self._set_signed(
-            "state.txt",
-            (
-                f"# generated {t6}\n"
-                f"fresh 1.0-1 ok\n"
-                f"lagged 1.0-1 ok {t0}\n"
-                f"future-skew 1.0-1 ok {t6 + self.mod.MAX_FUTURE_SKEW + 1}\n"
-            ).encode("utf-8"),
-        )
-        with mock.patch.object(self.mod.time, "time", return_value=t6):
-            st, _, body = _base.send_http_request(self.mod, "GET", "/arch-v3.db")
-            self.assertEqual(st, 200)
-            self.assertEqual(_base.db_pkg_names(body), ["fresh", "lagged"])
-
-            st, hdrs, _ = _base.send_http_request(self.mod, "GET", "/lagged-1.0-1.0-x86_64.pkg.tar.zst")
-            self.assertEqual(st, 302)
-            self.assertEqual(hdrs["location"], self.mod.GH + "lagged-1.0-1.0-x86_64.pkg.tar.zst")
-
-            st, _, _ = _base.send_http_request(self.mod, "GET", "/future-skew-1.0-1.0-x86_64.pkg.tar.zst")
-            self.assertEqual(st, 404)
-
-        # Day 7 + 1s (lag 604801s > 604800s): lagged omitted from db (Arch fallback);
-        # also served.json entry from Day 6 has expired (> 24h), so direct download is 404.
-        t_over = t0 + _base.SEVEN_DAYS + 1
-        self._set_signed(
-            "state.txt",
-            f"# generated {t_over}\nfresh 1.0-1 ok\nlagged 1.0-1 ok {t0}\n".encode("utf-8"),
-        )
-        with mock.patch.object(self.mod.time, "time", return_value=t_over):
-            st, _, body = _base.send_http_request(self.mod, "GET", "/arch-v3.db")
-            self.assertEqual(st, 200)
+            {"name": "outdated", "ver": "1.0-1.0"},
+        ]))
+        self._set_state(t0, "fresh 1.0-1", "outdated 1.0-1")
+        with mock.patch.object(self.mod.time, "time", return_value=t0):
+            _, _, body = _base.send_http_request(self.mod, "GET", "/arch-v3.db")
             self.assertEqual(_base.db_pkg_names(body), ["fresh"])
-
-            st, _, _ = _base.send_http_request(self.mod, "GET", "/lagged-1.0-1.0-x86_64.pkg.tar.zst")
+            st, _, _ = _base.send_http_request(self.mod, "GET", "/outdated-1.0-1.0-x86_64.pkg.tar.zst")
             self.assertEqual(st, 404)
-
-            st, hdrs, _ = _base.send_http_request(self.mod, "GET", "/fresh-1.0-1.0-x86_64.pkg.tar.zst")
-            self.assertEqual(st, 302)
-            self.assertEqual(hdrs["location"], self.mod.GH + "fresh-1.0-1.0-x86_64.pkg.tar.zst")
-
-        # Stale state.txt itself (generated > 7d ago): strict exact-match mode drops lagged, keeps fresh.
-        t_stale_state = t0 + _base.SEVEN_DAYS + 10
-        self._set_signed(
-            "state.txt",
-            f"# generated {t0}\nlagged 1.0-1 ok {t_stale_state - 60}\n".encode("utf-8"),
-        )
-        with mock.patch.object(self.mod.time, "time", return_value=t_stale_state):
-            st, _, body = _base.send_http_request(self.mod, "GET", "/arch-v3.db")
-            self.assertEqual(st, 200)
-            self.assertEqual(_base.db_pkg_names(body), ["fresh"])
+        with mock.patch.object(self.mod.time, "time", return_value=t0 + _base.SEVEN_DAYS + 1):
+            _, _, body = _base.send_http_request(self.mod, "GET", "/arch-v3.db")
+            self.assertEqual(_base.db_pkg_names(body), [])
 
     def test_package_absent_from_db_orphan_and_allowlist_ttl_expiry(self):
         t0 = 1_700_000_000
@@ -226,6 +183,7 @@ class TestRedirectScenarios(unittest.TestCase):
             {"name": "orphan", "ver": "1.0-1.0"},
         ]
         self._set_signed("arch-v3.db", _base.make_db_tar(v3))
+        self._set_state(t0, "present 1.0-1", "orphan 1.0-1")
 
         with mock.patch.object(self.mod.time, "time", return_value=t0):
             st, _, body = _base.send_http_request(self.mod, "GET", "/arch-v3.db")
@@ -271,21 +229,21 @@ class TestRedirectScenarios(unittest.TestCase):
         self._set_cachy()
         self._set_arch(
             core_entries=[{"name": "exact", "ver": "1.0-1"}],
-            extra_entries=[{"name": "lagged", "ver": "2.0-1"}],
+            extra_entries=[{"name": "other", "ver": "2.0-1"}],
         )
         v3 = [
             {"name": "exact", "ver": "1.0-1.0"},
-            {"name": "lagged", "ver": "1.0-1.0"},
+            {"name": "other", "ver": "2.0-1.0"},
         ]
         self._set_signed("arch-v3.db", _base.make_db_tar(v3))
         self._set_signed("arch-v3.files", _base.make_db_tar(v3, include_files=True))
-        self._set_signed("state.txt", f"# generated {t0}\nlagged 1.0-1 ok {t0 - 100}\n".encode("utf-8"))
+        self._set_state(t0, "exact 1.0-1", "other 2.0-1")
 
         with mock.patch.object(self.mod.time, "time", return_value=t0):
-            # Healthy baseline serves both exact and lagged, populating served.json.
+            # Healthy baseline serves both packages, populating served.json.
             st, _, body = _base.send_http_request(self.mod, "GET", "/arch-v3.db")
             self.assertEqual(st, 200)
-            self.assertEqual(_base.db_pkg_names(body), ["exact", "lagged"])
+            self.assertEqual(_base.db_pkg_names(body), ["exact", "other"])
 
             # 1. GitHub release db unreachable -> HTTP 200 empty db (official Arch fallback);
             #    previously served allow-list stays intact for in-flight downloads.
@@ -330,13 +288,13 @@ class TestRedirectScenarios(unittest.TestCase):
                 self.assertEqual(_base.db_pkg_names(body), [], repo)
                 self.remote[key] = saved
 
-            # 5. state.txt unreachable -> degrades to strict mode (exact served, lagged -> Arch).
+            # 5. state.txt unreachable -> empty db.
             self.remote[self.mod.GH + "state.txt"] = urllib.error.HTTPError(
                 self.mod.GH + "state.txt", 503, "Service Unavailable", {}, None
             )
             st, _, body = _base.send_http_request(self.mod, "GET", "/arch-v3.db")
             self.assertEqual(st, 200)
-            self.assertEqual(_base.db_pkg_names(body), ["exact"])
+            self.assertEqual(_base.db_pkg_names(body), [])
 
         # 6. Non-HTTPS redirect rejected by HttpsOnlyRedirects; HTTPS redirect permitted.
         redir = self.mod.HttpsOnlyRedirects()
