@@ -84,7 +84,7 @@ SigLevel = PackageRequired DatabaseNever
 Server = http://127.0.0.1:8871
 ```
 
-User units (build demand). Set `REPO=` in the service if your clone is not at `~/arch-v3-repo`:
+User units (build demand), run as your own user, not as root. Set `REPO=` in the service if your clone is not at `~/arch-v3-repo`:
 
 ```sh
 install -Dm644 local/arch-v3-request-builds.{path,service} -t ~/.config/systemd/user/

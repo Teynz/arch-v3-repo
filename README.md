@@ -34,7 +34,9 @@ sudo pacman-key --add arch-v3-repo.asc
 sudo pacman-key --lsign-key 961B79D8618A4C989D5296C9991A2D2746959E13
 ```
 
-Keep `SigLevel = Required` (pacman default): db and packages are signed.
+Use the `[arch-v3]` section from `local/README.md` unchanged: the filter verifies the db signature itself, pacman verifies every package.
+
+After a change of the build flags, reinstall installed packages once with `sudo pacman -S <package>`: the rebuild has the same version, so `-Syu` does not replace them.
 
 ## Emergency off
 
@@ -49,5 +51,6 @@ Comment out `[arch-v3]` in `/etc/pacman.conf`, then `sudo pacman -Syuu` (goes ba
 ## Known limits
 
 - The metric is a heuristic: native code size says which packages a rebuild *can* affect, not how much faster they get (realistically ≈ 0–1 % overall).
-- Builds running longer than 5 h fail and are skipped for that version.
+- Builds running longer than 5 h fail; like any failure they are retried once per day and then enter the failure timeout.
+- If a publish run is cancelled between uploading a file and its signature, later runs abort and the client gets an empty db (official packages); delete the unsigned asset or re-sign it by hand.
 - During a publish, `pacman -Sy` can briefly see a db/signature mismatch; retry.
