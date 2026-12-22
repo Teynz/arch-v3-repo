@@ -3442,7 +3442,7 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
         set_signed("arch-v3.files", make_db_tar(v3_without_lilv, include_files=True))
         set_signed(
             "state.txt",
-            f"# generated {t0}\n# timeout lilv 0 1 {until}\ngood 1.0-1 ok\nlilv 2.0-1 failed 2026-12-03\n".encode("utf-8"),
+            f"# generated {t0}\n# timeout lilv 0 1 {until}\ngood 1.0-1 ok checked2\nlilv 2.0-1 failed 2026-12-03\n".encode("utf-8"),
         )
 
         with mock.patch.object(mod, "fetch", side_effect=fake_fetch), \
@@ -3489,9 +3489,9 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
                     f"# generated {until - 1}\n"
                     f"# timeout lilv 0 1 {until}\n"
                     f"# timeout exact-to 0 1 {until}\n"
-                    f"good 1.0-1 ok\n"
-                    f"lilv 1.0-1 ok {t0}\n"
-                    f"exact-to 1.0-1 ok\n"
+                    f"good 1.0-1 ok checked2\n"
+                    f"lilv 1.0-1 ok checked2\n"
+                    f"exact-to 1.0-1 ok checked2\n"
                 ).encode("utf-8"),
             )
             self.assertEqual(db_pkg_names(mod.build("db", now=until - 1)), ["good"])
@@ -3501,8 +3501,8 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
                 (
                     f"# generated {until}\n"
                     f"# timeout exact-to 0 1 {until}\n"
-                    f"good 1.0-1 ok\n"
-                    f"exact-to 1.0-1 ok\n"
+                    f"good 1.0-1 ok checked2\n"
+                    f"exact-to 1.0-1 ok checked2\n"
                 ).encode("utf-8"),
             )
             self.assertEqual(db_pkg_names(mod.build("db", now=until)), ["exact-to", "good"])
