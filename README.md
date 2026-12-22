@@ -9,23 +9,23 @@ Personal pacman repository: official Arch Linux packages rebuilt with `-march=x8
 | Part | Where | What |
 |---|---|---|
 | `update-list.sh` | laptop | Installed core/extra pkgbases where no CachyOS repo ships any subpackage, scored by installed native (ELF) code per pkgbase (any native code; `MIN_KIB` optional threshold), minus `exclude.txt` → `packages.txt`, commit + push on `main`; warns when an installed package now in CachyOS needs `pacman -Syuu` once |
-| `plan` job (`plan.sh`) | hourly (:53) | Queries Arch `core`/`extra` and all 4 CachyOS dbs (`cachyos-v3`, `cachyos-core-v3`, `cachyos-extra-v3`, `cachyos`; fails closed on lookup error). Excludes any pkgbase with a pkgname in CachyOS, tracks `outdated_since` in `state.txt` (never reset on later bumps), keeps outdated builds published while lag ≤ 7 days, skips pkgbases in failure timeout until their timeout expires, and schedules pruning once > 7 days, dropped, gone from Arch, or shipped by CachyOS |
-| `prune` job (`publish.sh`) | before builds | Removes > 7 d stale, dropped, removed-from-Arch, or CachyOS-shipped pkgbases from the db, persists signed `state.txt` (`state.txt.sig`) with `outdated_since` and daily `# generated` heartbeat, and deletes orphan assets after a 24 h grace window |
-| `build` job (`build.sh`) | per pkgbase | Official PKGBUILD at the Arch release tag in a fresh `ghcr.io/archlinux/archlinux:base-devel` container (deps only from Arch; per-pkgbase build fixes, example/doc switches, `-O2` exclusions, and explicit `nocheck <reason>` opt-outs in `buildopts.conf`). C/C++ uses `-march=x86-64-v3 -O3 -mtune=znver3 -fomit-frame-pointer -momit-leaf-frame-pointer` (with `-O2` overrides in `buildopts.conf`), Rust uses `-C target-cpu=x86-64-v3`, Go uses `GOAMD64=v3`. pkgrel `N`→`N.0`, `N.M`→`N.(M+1)` (valid single-dot `makepkg` decimal; `N.0` sorts strictly below Arch's `N.1` rebuilds). Official `check()` test suites always run (`--check`; failing tests fail the build unless opted out via `nocheck <reason>` in `buildopts.conf`); `--skippgpcheck` (sources still verified by PKGBUILD checksums). No secrets in this job |
-| `publish` job (`publish.sh`) | after builds | Verifies artifact origin (`pkg-<base>`), `.PKGINFO` `pkgbase`/expected subpackages/versions, `.BUILDINFO` `check` state against `buildopts.conf`, and prior db/state signatures; signs packages and `state.txt`; uploads packages first, then files/db, then signed `state.txt`; retains replaced/removed package assets for 24 h before deleting; records failed builds in `state.txt` without removing a still-valid (≤ 7 d) build until 3 consecutive UTC failure days trigger a failure timeout (removed from db/files for 1 week, then 3 weeks on every subsequent round; never uploads a package in timeout) |
+| `test` job | push/manual | Runs `tests/`; nothing is planned, pruned or published in that run unless it passes. The hourly run skips it, so revert or fix a commit with failing tests at once |
+| `plan` job (`plan.sh`) | hourly (:53) | Compares Arch `core`/`extra`, all 4 CachyOS dbs (fails closed on lookup errors) and `state.txt`. Zero lag: withdraws every build that is not the exact rebuild of the current Arch version, has an old marker, was dropped from `packages.txt`, left Arch, is shipped by CachyOS, or is in failure timeout. Schedules the missing builds. Arch point releases (pkgrel `N.M`) are not rebuilt; official Arch is used |
+| `prune` job (`publish.sh`) | before builds | Removes withdrawn packages from the db, signs and uploads `state.txt` (at least daily, `# generated` heartbeat), deletes orphan assets after a 24 h grace window |
+| `build` job (`build.sh`) | per pkgbase | Official PKGBUILD at the Arch release tag in a fresh `ghcr.io/archlinux/archlinux:base-devel` container (deps only from Arch; per-pkgbase build fixes and `nocheck <reason>` opt-outs in `buildopts.conf`). C/C++: Arch's flags (`-O2`) with `-march=x86-64-v3 -ffp-contract=off -mtune=znver3 -fomit-frame-pointer -momit-leaf-frame-pointer`; Rust: `-C target-cpu=x86-64-v3`; Go: `GOAMD64=v3`. pkgrel `N`→`N.0` (sorts below Arch's `N.1` point releases). `check()` always runs unless opted out; a failing test fails the build. `--skippgpcheck` (sources are still verified by PKGBUILD checksums). No secrets in this job |
+| `publish` job (`publish.sh`) | after builds | Verifies artifact origin, `.PKGINFO` pkgbase/subpackages/versions and `.BUILDINFO` `check` state; signs and uploads packages, then files/db, then `state.txt`. Good builds are published even if others fail; a failed build is recorded and never served. Replaced assets are deleted after 24 h |
 | `keepalive` job | every run | Empty commit after 40 days without activity (GitHub disables cron workflows after 60 days) |
 
-Split packages (e.g. `systemd`, `systemd-libs`) are always built, published and removed together (per pkgbase).
-Published `ok` entries in `state.txt` (`<pkgbase> <arch-version> ok [outdated_since] checked`) carry a `checked` marker once built and verified under the `check()` gate. Older unmarked `ok` entries (pre-`check()` builds) are scheduled by `plan.sh` for a one-time rebuild while the old build stays served until replaced (if the rebuild's `check()` fails, the old build is kept under the existing failure/timeout policy). Packages with an explicit, documented `nocheck <reason>` opt-out in `buildopts.conf` also receive the `checked` marker once `publish.sh` verifies `.BUILDINFO` against `buildopts.conf`, so they are not rebuilt endlessly.
+Split packages (e.g. `lilv`, `lilv-docs`) are always built, published and removed together (per pkgbase).
+`<pkgbase> <arch-version> ok checked2` in `state.txt` marks a published build made with the current flags that went through the `check()` gate. Every other `ok` form is a legacy build: it is withdrawn and rebuilt.
 
-## Use (pacman.conf, place after the CachyOS repos, before `[core]`)
+**Tested means:** the package's own `check()` passed. Packages whose PKGBUILD has no `check()` are only build-tested: they compiled, nothing more.
 
-Recommended instead of the plain `Server` below: [`local/`](local/README.md), an on-demand local filter that enforces CachyOS precedence (pkgbase-atomic) and the 7-day lag limit client-side via signed `state.txt` (failing safe to official Arch if CI stalls or data is missing/corrupt) and keeps `packages.txt` in sync with your installed packages. Direct GitHub mode relies on CI pruning and cannot fail safe if CI stalls.
+## Use
 
-```
-[arch-v3]
-Server = https://github.com/Teynz/arch-v3-repo/releases/download/repo
-```
+Use the local filter in [`local/`](local/README.md) (setup there). It offers a package only if it is the exact, tested rebuild of the version in your Arch db and CachyOS does not ship it; if CI stalls or data is missing or invalid, pacman gets official Arch.
+
+Do not mount the release URL directly as `Server`: without the filter nothing checks on your machine whether the packages are still current.
 
 Signing key (`arch-v3-repo.asc`), fingerprint `961B79D8618A4C989D5296C9991A2D2746959E13`:
 

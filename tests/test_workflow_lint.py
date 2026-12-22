@@ -24,7 +24,7 @@ SECRET_REF_RE = re.compile(r"\bsecrets\.[A-Za-z_][A-Za-z0-9_]*")
 
 ALLOWED_PERM_SCOPES = {"contents", "actions"}
 ALLOWED_PERM_LEVELS = {"read", "write", "none"}
-READ_ONLY_JOBS = {"plan", "build"}
+READ_ONLY_JOBS = {"test", "plan", "build"}
 
 
 def _strip_inline_comment(s: str) -> str:
@@ -407,8 +407,18 @@ class TestWorkflowLint(unittest.TestCase):
         self.assertTrue(build_yml.is_file())
         doc = parse_yaml_stdlib(build_yml.read_text(encoding="utf-8"))
         jobs = doc["jobs"]
-        self.assertEqual(set(jobs.keys()), {"keepalive", "plan", "prune", "build", "publish"})
+        self.assertEqual(set(jobs.keys()), {"keepalive", "test", "plan", "prune", "build", "publish"})
         self.assertEqual(jobs["plan"]["permissions"], {"contents": "read"})
+        self.assertEqual(jobs["test"]["permissions"], {"contents": "read"})
+
+        # Gate: without a passed test job only the hourly schedule may plan, and everything else needs plan.
+        self.assertEqual(jobs["test"]["if"], "github.event_name != 'schedule'")
+        self.assertEqual(jobs["plan"]["needs"], "test")
+        self.assertIn("needs.test.result == 'success' || github.event_name == 'schedule'", jobs["plan"]["if"])
+        for job in ("prune", "build", "publish"):
+            self.assertIn("plan", jobs[job]["needs"])
+            self.assertIn("!cancelled()", jobs[job]["if"])   # else skipped along with the skipped test job
+            self.assertIn("needs.plan.result == 'success'", jobs[job]["if"])
         self.assertEqual(jobs["build"]["permissions"], {"contents": "read"})
         self.assertEqual(jobs["prune"]["permissions"], {"contents": "write"})
         self.assertEqual(jobs["publish"]["permissions"], {"contents": "write", "actions": "read"})

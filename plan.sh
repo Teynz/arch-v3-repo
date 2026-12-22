@@ -6,13 +6,12 @@
 #   or yields 0 packages, or if state.txt fetch returns an unexpected HTTP error.
 # - Rule 1: never builds a pkgbase if any CachyOS repo ships any of its pkgnames;
 #   prunes and drops any such pkgbase if previously published or failed.
-# - Rule 3: keeps an outdated ok build published while now - outdated_since <= 7d
-#   (recording outdated_since on first divergence, never resetting on later Arch bumps);
-#   prunes once > 7d, dropped from packages.txt, gone from Arch, or shipped by CachyOS.
+# - Zero lag: withdraws every ok build that is not the exact rebuild of the current Arch version, or
+#   that is dropped from packages.txt, gone from Arch, or shipped by CachyOS.
+# - Arch point releases (pkgrel N.M) are not rebuilt: official Arch is used, an older build is withdrawn.
 # - Failure timeout: skips pkgbases in active timeout (NOW < timeout_until) and prunes
 #   any lingering ok entry until the timeout expires.
-# - Checked marker: ok entries without the trailing 'checked' marker are scheduled for
-#   a one-time rebuild (keeping the old build served until replaced).
+# - 'checked2' marker: ok entries without it (old flags or untested) are withdrawn and rebuilt.
 set -euo pipefail
 
 ARCH_SYNC_DIR=${ARCH_SYNC_DIR:-/var/lib/pacman/sync}
@@ -20,7 +19,7 @@ PACKAGES_FILE=${PACKAGES_FILE:-packages.txt}
 RETRY=${RETRY:-}
 NOW=${NOW:-$(date -u +%s)}
 TODAY=${TODAY:-$(date -u -d "@$NOW" +%F)}
-MAX_LAG_SECONDS=${MAX_LAG_SECONDS:-604800}      # 7 days
+MAX_MATRIX_JOBS=256   # GitHub limit per matrix; the rest follows in the next run
 HEARTBEAT_SECONDS=${HEARTBEAT_SECONDS:-86400}   # refresh signed state.txt daily
 GITHUB_OUTPUT=${GITHUB_OUTPUT:-/dev/stdout}
 
@@ -184,7 +183,7 @@ else
   esac
 fi
 
-declare -A ok=() outdated=() checked=() failed=() fdate=() timeout_until=() seen_timeout=()
+declare -A ok=() checked=() failed=() fdate=() timeout_until=() seen_timeout=()
 state_generated=""
 grace_expired=0
 while IFS= read -r line || [ -n "$line" ]; do
@@ -230,20 +229,11 @@ while IFS= read -r line || [ -n "$line" ]; do
   [[ $v =~ ^[A-Za-z0-9._+~:@-]+$ ]] || { echo "ERROR: unsafe pkgver '$v' in state.txt" >&2; exit 1; }
   if [ "$s" = ok ]; then
     ok[$b]=$v
-    if [ -n "${m:-}" ]; then
-      [[ $d =~ ^[0-9]+$ ]] || { echo "ERROR: invalid outdated timestamp '$d' in state.txt" >&2; exit 1; }
-      [ "$m" = checked ] || { echo "ERROR: invalid ok marker '$m' in state.txt" >&2; exit 1; }
-      outdated[$b]=$d
-      checked[$b]=1
-    elif [ -n "${d:-}" ]; then
-      if [ "$d" = checked ]; then
-        checked[$b]=1
-      elif [[ $d =~ ^[0-9]+$ ]]; then
-        outdated[$b]=$d
-      else
-        echo "ERROR: invalid outdated timestamp or marker '$d' in state.txt" >&2; exit 1
-      fi
-    fi
+    case "${d:-}${m:+ $m}" in
+      checked2) checked[$b]=1 ;;
+      ''|checked) ;;   # legacy marker: not published
+      *) [[ "$d${m:+ $m}" =~ ^[0-9]+(\ checked)?$ ]] || { echo "ERROR: invalid ok marker '$d${m:+ $m}' in state.txt" >&2; exit 1; } ;;
+    esac
   elif [ "$s" = failed ]; then
     if [ -n "${m:-}" ]; then
       echo "ERROR: malformed state.txt line: $line" >&2; exit 1
@@ -258,7 +248,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   fi
 done < "$state_file"
 
-# 4. Plan rebuilds, prunes, drops, and outdated_since updates.
+# 4. Plan rebuilds, prunes and drops.
 [ -f "$PACKAGES_FILE" ] || { echo "ERROR: missing $PACKAGES_FILE" >&2; exit 1; }
 declare -A want_map=()
 want=()
@@ -285,8 +275,6 @@ need=()
 need_pkg_lines=()
 stale=()
 drop=()
-declare -A new_outdated=()
-outdated_changed=0
 
 if (( ${#want[@]} )); then
 for b in "${want[@]}"; do
@@ -316,24 +304,17 @@ for b in "${want[@]}"; do
     continue
   fi
 
-  if [ "${ok[$b]:-}" = "$v" ]; then
-    if [ -n "${outdated[$b]:-}" ]; then outdated_changed=1; fi
-    if [ -n "${checked[$b]:-}" ]; then
-      continue
-    fi
+  if [[ " ${arch_pkgvers[$b]}" =~ -[0-9]+\.[0-9]+(\ |$) ]]; then
+    echo "skip $b $v (Arch point release, not rebuilt)"
+    if [ -n "${ok[$b]:-}" ]; then stale+=("$b"); fi
+    continue
+  fi
+
+  if [ "${ok[$b]:-}" = "$v" ] && [ -n "${checked[$b]:-}" ]; then
+    continue
   elif [ -n "${ok[$b]:-}" ]; then
-    since=${outdated[$b]:-}
-    if [ -z "$since" ] || (( since > NOW )); then
-      since=$NOW
-      outdated_changed=1
-    fi
-    age=$(( NOW - since ))
-    if (( age > MAX_LAG_SECONDS )); then
-      echo "prune $b (lag ${age}s > ${MAX_LAG_SECONDS}s)"
-      stale+=("$b")
-    else
-      new_outdated[$b]=$since
-    fi
+    echo "withdraw $b ${ok[$b]} (Arch has $v; rebuild)"
+    stale+=("$b")
   fi
 
   if [ "${failed[$b]:-}" = "$v" ] && [ -z "$RETRY" ] && [ "${fdate[$b]:-}" = "$TODAY" ] && (( t_until == 0 )); then
@@ -341,13 +322,13 @@ for b in "${want[@]}"; do
     continue
   fi
 
-  [[ $v =~ ^([0-9]+:)?[A-Za-z0-9._+~]+-[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: unsupported Arch pkgver '$v' for $b" >&2; exit 1; }
+  [[ $v =~ ^([0-9]+:)?[A-Za-z0-9._+~]+-[0-9]+$ ]] || { echo "ERROR: unsupported Arch pkgver '$v' for $b" >&2; exit 1; }
   read -ra pvs <<<"${arch_pkgvers[$b]:-}"
   (( ${#pvs[@]} > 0 )) || { echo "ERROR: no Arch subpackages recorded for $b" >&2; exit 1; }
   for pv_pair in "${pvs[@]}"; do
     pn=${pv_pair%%=*}
     pv=${pv_pair#*=}
-    [[ $pv =~ ^([0-9]+:)?[A-Za-z0-9._+~]+-[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: unsupported Arch pkgver '$pv' for $b/$pn" >&2; exit 1; }
+    [[ $pv =~ ^([0-9]+:)?[A-Za-z0-9._+~]+-[0-9]+$ ]] || { echo "ERROR: unsupported Arch pkgver '$pv' for $b/$pn" >&2; exit 1; }
     need_pkg_lines+=("$b"$'\t'"$pn"$'\t'"$pv")
   done
   need+=("$(jq -nc --arg b "$b" --arg v "$v" '{base:$b, ver:$v, tag:($v | gsub(":"; "-"))}')")
@@ -379,10 +360,14 @@ if (( state_existed == 1 )); then
 fi
 
 sync_state=false
-if (( ${#stale[@]} > 0 || ${#drop[@]} > 0 || outdated_changed == 1 || grace_expired == 1 || heartbeat_due == 1 )); then
+if (( ${#stale[@]} > 0 || ${#drop[@]} > 0 || grace_expired == 1 || heartbeat_due == 1 )); then
   sync_state=true
 fi
 
+if (( ${#need[@]} > MAX_MATRIX_JOBS )); then
+  echo "::warning::${#need[@]} builds needed, only the first $MAX_MATRIX_JOBS start in this run"
+  need=("${need[@]:0:MAX_MATRIX_JOBS}")
+fi
 if (( ${#need[@]} )); then
   need_json=$(printf '%s\n' "${need[@]}" | jq -sc .)
 else
@@ -407,21 +392,10 @@ else
   drop_json='[]'
 fi
 
-if (( ${#new_outdated[@]} )); then
-  outdated_json=$(
-    for b in "${!new_outdated[@]}"; do
-      printf '%s\t%s\n' "$b" "${new_outdated[$b]}"
-    done | sort | jq -Rsc 'split("\n") | map(select(length > 0) | split("\t") | {key: .[0], value: (.[1] | tonumber)}) | from_entries'
-  )
-else
-  outdated_json='{}'
-fi
-
 {
   echo "need=$need_json"
   echo "need_pkgs=$need_pkgs_json"
   echo "stale=$stale_json"
   echo "drop=$drop_json"
-  echo "outdated=$outdated_json"
   echo "sync_state=$sync_state"
 } >> "$GITHUB_OUTPUT"

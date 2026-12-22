@@ -1,7 +1,7 @@
 name: build
 on:
   schedule:
-    # hourly: plans rebuilds, persists outdated_since (7d lag window), prunes >7d/dropped/CachyOS packages;
+    # hourly: plans rebuilds and withdraws outdated/dropped/CachyOS packages at once;
     # a build that failed for the current Arch version is retried once per UTC day
     - cron: "53 * * * *"
   workflow_dispatch:   # manual run: also retries failed builds
@@ -29,7 +29,22 @@ jobs:
               commit --allow-empty -m "keepalive" && git push
           fi
 
+  test:   # gate for push/manual runs; skipped hourly to keep that run short
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    container: ghcr.io/archlinux/archlinux:base   # same bash/pacman/bsdtar as the jobs below, Python with zstd
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          pacman -Syu --noconfirm --needed python jq git
+          python3 -m unittest discover -s tests -t .
+
   plan:
+    needs: test
+    if: ${{ !cancelled() && (needs.test.result == 'success' || github.event_name == 'schedule') }}
     runs-on: ubuntu-latest
     container: ghcr.io/archlinux/archlinux:base   # not Docker Hub: anonymous pulls get rate-limited
     permissions:
@@ -39,7 +54,6 @@ jobs:
       need_pkgs: ${{ steps.plan.outputs.need_pkgs }}
       stale: ${{ steps.plan.outputs.stale }}
       drop: ${{ steps.plan.outputs.drop }}
-      outdated: ${{ steps.plan.outputs.outdated }}
       sync_state: ${{ steps.plan.outputs.sync_state }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,9 +64,10 @@ jobs:
           bash ./plan.sh
           cat "$GITHUB_OUTPUT"
 
-  prune:   # prune expired/dropped/CachyOS packages and persist signed state.txt before builds
+  prune:   # withdraw outdated/dropped/CachyOS packages and persist signed state.txt before builds
     needs: plan
-    if: needs.plan.outputs.sync_state == 'true'
+    # status function needed: a skipped test job would otherwise skip this job too
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.sync_state == 'true' }}
     runs-on: ubuntu-latest
     container: ghcr.io/archlinux/archlinux:base
     permissions:
@@ -66,7 +81,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           STALE: ${{ needs.plan.outputs.stale }}
           DROP: ${{ needs.plan.outputs.drop }}
-          OUTDATED: ${{ needs.plan.outputs.outdated }}
 
   build:   # runs foreign build code: no secrets, read-only token
     needs: [plan, prune]
@@ -93,7 +107,7 @@ jobs:
         with:
           name: pkg-${{ matrix.pkg.base }}
           path: out/*.pkg.tar.zst
-          retention-days: 1
+          retention-days: 3   # a full rebuild can take longer than a day
 
   publish:
     needs: [plan, prune, build]
@@ -117,7 +131,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NEED: ${{ needs.plan.outputs.need }}
           NEED_PKGS: ${{ needs.plan.outputs.need_pkgs }}
-          OUTDATED: ${{ needs.plan.outputs.outdated }}
       - name: report build failures (red only for new ones)
         run: |
           [ -s failures.txt ] || exit 0

@@ -34,7 +34,7 @@ Notes to remember for the design:
   do not build with Clang; the build container needs `clang`/`lld`.
 
 ## Rust: codegen-units=1 + fat LTO (2026-12-13)
-Only for Rust pkgbases where it is measurable (benchmark with/without before adopting; build time grows). Candidates: check which of the 69 pkgbases are Rust (e.g. via `cargo` in makedepends). Per-package override in buildopts.conf, not global.
+Only for Rust pkgbases where it is measurable (benchmark with/without before adopting; build time grows). Candidates: check which of the pkgbases are Rust (e.g. via `cargo` in makedepends). Per-package override in buildopts.conf, not global.
 
 ## Local AUR/self-built packages in the bot (2026-12-13)
 ryzenadj, fatrace, fuse-archive, libtexprintf, sync-my-l2p (+ 7 AUR/Chaotic native pkgs). Needs a safe AUR source path in build.sh: pinned commit hash per package, review of PKGBUILD diff, no -git packages, no network after source fetch. Currently build.sh only clones gitlab.archlinux.org/archlinux/packaging/packages.
@@ -45,17 +45,11 @@ Goal: no package built with the v3 flags may crash at runtime; test it BEFORE th
   Check first whether the build already runs `check()` (makepkg runs it unless `--nocheck`/`!check` is set) and enforce it; do not reimplement
   upstream test suites.
 - Own test tasks only as minimal additions (e.g. a smoke run `<binary> --version`, `ldd`/`namcap`-style load check) for packages without usable tests.
-- Failing tests: the package is NOT published (state = failed, old good build stays until the 7-day rule prunes it); flaky/unavailable tests go into a
+- Failing tests: the package is NOT published (state = failed); flaky/unavailable tests go into a
   per-package allowlist in `buildopts.conf` with a reason (like `exclude.txt`).
 - Watch: build time against the 6 h GitHub job limit, tests needing network/GPU/display, and tests that are known to fail upstream on Arch too
   (compare against a non-v3 baseline before blaming the flags).
-- Step 1 (small): remove `--nocheck` from `build.sh` (`makepkg -s --noconfirm --nocheck …`) and add a per-package opt-out as a new `buildopts.conf` tool
-  `nocheck <reason>` next to `deps`/`makepkg`. Step 2: revisit the existing `-Dtests=disabled/false/no` entries in `buildopts.conf`
-  (pipewire, tinysparql, networkmanager, spice-gtk, colord): they switch the upstream tests off at build time, so `check()` has nothing to run there.
-- Decision (Paul 2026-12-13): ALL official tests always run; only a tested package may be published. 12 pkgbases currently disable tests in `buildopts.conf`
-  (pipewire, tinysparql, networkmanager, spice-gtk, colord, librist, pygobject, spice, mbedtls, nextcloud-client, qcoro, libjpeg-turbo);
-  apply `enable-tests-buildopts.py` (strict regex, aborts if a flag is not found exactly once; keeps pipewire `-Dexamples`, qcoro `-DQCORO_BUILD_EXAMPLES`) together
-  with the `--nocheck` removal in ONE change, then update the stale `--nocheck` comment in `buildopts.conf` (line ~36).
+- [x] `check()` always runs, opt-out only via `nocheck <reason>`; the test switches in `buildopts.conf` are gone.
 
 ## Merge blockers for branch `neon/redirect-stale-todo` (2026-12-14, Neon re-review of `d2329ef` = BLOCKERS)
 Fix on the branch, then Neon re-review until `VERDICT: MERGE-OK`, then merge to `main`, push, build. Spec: claude_code `prompts/arch-v3-merge-finish-20261214.md`.
@@ -68,10 +62,10 @@ Fix on the branch, then Neon re-review until `VERDICT: MERGE-OK`, then merge to 
 - [x] Investigated run `49128585388`: `lilv` fails in `build()` before `check()` (doxygen 1.18.0-2 XML vs python-sphinxygen 1.0.12-2 `AssertionError` sphinxygen.py:712; same on plain Arch). Handled by the failure-timeout policy below.
 
 ## Open (Paul decisions 2026-12-14)
-- [ ] **Failure timeout policy (Paul):** a pkgbase that fails to build for 3 days gets a timeout: removed from the mirror for 1 week (the local redirect script then serves it from Arch servers only). After the week it retries; if it fails 3 times again it is removed again for 3 weeks, repeating (3 weeks each time). State in `state.txt`, offline tests first (TDD). First user: `lilv`.
-- [ ] **Packages built before the check() gate** (`--nocheck`) stay served while `ok[$b] == $v` (plan.sh ~268). Decide: one-time rebuild/prune so only tested packages remain (goal: 100 % tested).
+- [x] **Failure timeout policy (Paul):** a pkgbase that fails to build for 3 days gets a timeout: removed from the mirror for 1 week (the local redirect script then serves it from Arch servers only). After the week it retries; if it fails 3 times again it is removed again for 3 weeks, repeating (3 weeks each time). State in `state.txt`, offline tests first (TDD). First user: `lilv`.
+- [x] **Packages built before the check() gate** are withdrawn and rebuilt (`checked2` marker).
 - [ ] `nocheck` reason validation accepts any non-whitespace text (e.g. `#`); optionally require a minimum length (minor from review 2026-12-14).
-- [ ] More pipeline tests for TDD (Neon High): end-to-end plan -> build -> publish fixtures, workflow lint, state/timeout transitions, redirect script scenarios.
+- [x] More pipeline tests for TDD (Neon High): end-to-end plan -> build -> publish fixtures, workflow lint, state/timeout transitions, redirect script scenarios.
 - [ ] Later research (Paul): can `--yolo` for Hydrogen run in a lightweight container, or are there better ways (scoped permissions, allow rules)? Until then no `--yolo` for Hydrogen.
 - DECISION (UNCERTAIN, Claude 2026-12-14): `continue-on-error: true` on `download-artifact` in `build.yml:108-113` stays. Reason: when all builds fail there is no artifact and `publish.sh` must still record failures in `state.txt`. Downside: a transient artifact-API error is recorded as a build failure. Unverified whether `download-artifact` v8.0.2 exits 0 on 0 pattern matches; a later Opus/Neon may switch if verified.
 

@@ -18,3 +18,9 @@ avr-libc
 seabios
 # Electron app (JS); trademark restrictions on redistribution
 signal-desktop
+# boot/storage/crypto-critical: official builds only
+btrfs-progs
+kmod
+mdadm
+nss
+systemd

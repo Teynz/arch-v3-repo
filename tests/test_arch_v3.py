@@ -1304,44 +1304,54 @@ class TestPlanCachyAndLag(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0, f"expected fail-closed on {label}")
             self.assertEqual(out, {}, f"must not emit outputs on {label}")
 
-    def test_exact_7_day_boundary_and_clock_never_resets(self):
+    def test_version_bump_withdraws_at_once(self):
         t0 = 1_700_000_000
         (self.arch_dir / "core.db").write_bytes(make_db_tar([{"name": "foo", "ver": "2.0-1"}]))
         (self.arch_dir / "extra.db").write_bytes(make_db_tar([{"name": "bar", "ver": "1.0-1"}]))
         self._write_default_cachy()
-
-        # Day 0: first divergence records outdated_since=t0, keeps published (not pruned)
-        res, out = self._run_plan(["foo", "bar"], f"# generated {t0}\nfoo 1.0-1 ok checked\nbar 1.0-1 ok checked\n", now=t0)
+        state = f"# generated {t0}\nfoo 1.0-1 ok checked2\nbar 1.0-1 ok checked2\n"
+        res, out = self._run_plan(["foo", "bar"], state, now=t0)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(json.loads(out["stale"]), [])
-        self.assertEqual(json.loads(out["outdated"]), {"foo": t0})
-        self.assertEqual([x["base"] for x in json.loads(out["need"])], ["foo"])
+        self.assertNotIn("outdated", out)
+        self.assertEqual(json.loads(out["stale"]), ["foo"])
+        self.assertEqual(json.loads(out["drop"]), [])
+        self.assertEqual(json.loads(out["need"]), [{"base": "foo", "ver": "2.0-1", "tag": "2.0-1"}])
         self.assertEqual(out["sync_state"], "true")
 
-        # Day 5: Arch bumps foo again to 2.1-1 => outdated_since stays t0 (never resets)
-        (self.arch_dir / "core.db").write_bytes(make_db_tar([{"name": "foo", "ver": "2.1-1"}]))
-        t5 = t0 + 5 * 86400
-        state5 = f"# generated {t5}\nfoo 1.0-1 ok {t0} checked\nfoo 2.0-1 failed 2026-12-13\nbar 1.0-1 ok checked\n"
-        res, out = self._run_plan(["foo", "bar"], state5, now=t5)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(json.loads(out["stale"]), [])
-        self.assertEqual(json.loads(out["outdated"]), {"foo": t0})
-        self.assertEqual(json.loads(out["need"]), [{"base": "foo", "ver": "2.1-1", "tag": "2.1-1"}])
-
-        # Exact 7 days (t0 + 604800): still NOT pruned
-        t7 = t0 + SEVEN_DAYS
-        state7 = f"# generated {t7}\nfoo 1.0-1 ok {t0} checked\nfoo 2.1-1 failed 2026-12-13\nbar 1.0-1 ok checked\n"
-        res, out = self._run_plan(["foo", "bar"], state7, now=t7)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(json.loads(out["stale"]), [])
-        self.assertEqual(json.loads(out["outdated"]), {"foo": t0})
-
-        # 7 days + 1 second (t0 + 604801): PRUNED!
-        res, out = self._run_plan(["foo", "bar"], state7, now=t7 + 1)
+        # Withdrawn even if today's rebuild already failed (no new build scheduled)
+        res, out = self._run_plan(["foo", "bar"], state + "foo 2.0-1 failed 2026-12-13\n", now=t0)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(out["stale"]), ["foo"])
-        self.assertEqual(json.loads(out["outdated"]), {})
+        self.assertEqual(json.loads(out["need"]), [])
+
+    def test_point_release_skipped_and_old_build_withdrawn(self):
+        t0 = 1_700_000_000
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([
+            {"name": "foo", "ver": "1.0-1.1"},
+            {"name": "spl", "ver": "2.0-1"},
+            {"name": "spl-sub", "base": "spl", "ver": "1:3.0-1.2"},
+        ]))
+        (self.arch_dir / "extra.db").write_bytes(make_db_tar([{"name": "bar", "ver": "1.0-1"}]))
+        self._write_default_cachy()
+        res, out = self._run_plan(["foo", "spl", "bar"], f"# generated {t0}\nfoo 1.0-1 ok checked2\n", now=t0)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("skip foo 1.0-1.1 (Arch point release", res.stdout)
+        self.assertIn("skip spl 2.0-1 (Arch point release", res.stdout)
+        self.assertEqual(json.loads(out["stale"]), ["foo"])
+        self.assertEqual([x["base"] for x in json.loads(out["need"])], ["bar"])
         self.assertEqual(out["sync_state"], "true")
+
+    def test_matrix_capped_at_github_limit_but_all_stale_withdrawn(self):
+        t0 = 1_700_000_000
+        names = [f"p{i:03d}" for i in range(260)]
+        (self.arch_dir / "core.db").write_bytes(make_db_tar([{"name": n, "ver": "1.0-1"} for n in names]))
+        (self.arch_dir / "extra.db").write_bytes(make_db_tar([{"name": "bar", "ver": "1.0-1"}]))
+        self._write_default_cachy()
+        state = f"# generated {t0}\n" + "".join(f"{n} 1.0-1 ok checked\n" for n in names)
+        res, out = self._run_plan(names, state, now=t0)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(json.loads(out["need"])), 256)
+        self.assertEqual(json.loads(out["stale"]), names)
 
     def test_split_pkgbase_version_selection_and_orphan_cleanup(self):
         t0 = 1_700_000_000
@@ -1374,17 +1384,17 @@ class TestPlanCachyAndLag(unittest.TestCase):
         (self.arch_dir / "extra.db").write_bytes(make_db_tar([{"name": "other", "ver": "1.0-1"}]))
         self._write_default_cachy()
         # Pre-merge legacy state.txt (no # generated, no checked marker): triggers sync_state heartbeat
-        # and schedules a one-time checked rebuild without pruning the existing build.
+        # withdraws the untested build and schedules its rebuild.
         legacy_state = "# pkgbase arch-version-built-from ok|failed\nokpkg 1.0-1 ok\n"
         res, out = self._run_plan(["okpkg"], legacy_state, now=t0)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(out["need"]), [{"base": "okpkg", "ver": "1.0-1", "tag": "1.0-1"}])
         self.assertEqual(json.loads(out["need_pkgs"]), {"okpkg": {"okpkg": "1.0-1"}})
-        self.assertEqual(json.loads(out["stale"]), [])
+        self.assertEqual(json.loads(out["stale"]), ["okpkg"])
         self.assertEqual(out["sync_state"], "true")
 
         # Missing # generated with checked marker: triggers sync_state heartbeat without rebuilding okpkg
-        checked_no_gen = "# pkgbase arch-version ok [outdated_since] [checked] | failed YYYY-MM-DD\nokpkg 1.0-1 ok checked\n"
+        checked_no_gen = "# pkgbase arch-version ok checked2 | failed YYYY-MM-DD\nokpkg 1.0-1 ok checked2\n"
         res, out = self._run_plan(["okpkg"], checked_no_gen, now=t0)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(out["need"]), [])
@@ -1464,18 +1474,17 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             "# generated 1000\n"
             "activefail 3.0-1 failed 2026-12-12\n"
             "failonly 1.0-1 failed 2026-12-10\n"
-            "keeppkg 1.0-1 ok\n"
+            "keeppkg 1.0-1 ok checked2\n"
             "oldpkg 1.0-1 ok 1000\n"
         ).encode("utf-8")
         self._put_signed_asset("state.txt", state0)
 
-        # Prune oldpkg (stale+drop) and failonly (drop), mark keeppkg outdated since 2000
+        # Prune oldpkg (stale+drop) and failonly (drop)
         self.gh_log.write_text("", encoding="utf-8")
         res = self._run_publish({
             "PRUNE": "1",
             "STALE": '["oldpkg"]',
             "DROP": '["oldpkg","failonly"]',
-            "OUTDATED": '{"keeppkg":2000}',
             "NOW": "2000",
             "TODAY": "2026-12-13",
             "GRACE_SECONDS": "86400",
@@ -1496,7 +1505,7 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         state1 = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
         self.assertEqual((self.rel_dir / "state.txt.sig").read_bytes(), mock_sig(state1.encode("utf-8")))
         self.assertIn("# generated 2000\n", state1)
-        self.assertIn("keeppkg 1.0-1 ok 2000\n", state1)
+        self.assertIn("keeppkg 1.0-1 ok checked2\n", state1)
         self.assertIn("activefail 3.0-1 failed 2026-12-12\n", state1)
         self.assertNotIn("oldpkg 1.0-1", state1)
         self.assertNotIn("failonly ", state1)
@@ -1510,7 +1519,6 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             "PRUNE": "1",
             "STALE": "[]",
             "DROP": "[]",
-            "OUTDATED": '{"keeppkg":2000}',
             "NOW": "88399",
             "TODAY": "2026-12-14",
             "GRACE_SECONDS": "86400",
@@ -1523,7 +1531,6 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             "PRUNE": "1",
             "STALE": "[]",
             "DROP": "[]",
-            "OUTDATED": '{"keeppkg":2000}',
             "NOW": "88400",
             "TODAY": "2026-12-14",
             "GRACE_SECONDS": "86400",
@@ -1544,7 +1551,6 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             "PRUNE": "1",
             "STALE": '["keeppkg"]',
             "DROP": '["keeppkg"]',
-            "OUTDATED": "{}",
             "NOW": "90000",
             "TODAY": "2026-12-14",
             "GRACE_SECONDS": "0",
@@ -1553,7 +1559,7 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), [])
         self.assertFalse((self.rel_dir / "keeppkg-1.0-1.0-x86_64.pkg.tar.zst").exists())
 
-    def test_publish_failed_preserves_lagged_ok_and_success_drops_removed_subpkg(self):
+    def test_publish_failed_withdraws_old_build_and_success_drops_removed_subpkg(self):
         entries = [
             {"name": "keeppkg", "base": "keeppkg", "ver": "1.0-1.0", "filename": "keeppkg-1.0-1.0-x86_64.pkg.tar.zst"},
             {"name": "spl", "base": "spl", "ver": "1.0-1.0", "filename": "spl-1.0-1.0-x86_64.pkg.tar.zst"},
@@ -1565,7 +1571,7 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             self._put_signed_asset(e["filename"], make_pkg_tar(e["name"], e["base"], e["ver"]))
         self._put_signed_asset(
             "state.txt",
-            b"# generated 1000\nkeeppkg 1.0-1 ok 1000\nspl 1.0-1 ok 1000\n",
+            b"# generated 1000\nkeeppkg 1.0-1 ok checked2\nspl 1.0-1 ok checked2\n",
         )
 
         # spl succeeds (only 'spl', dropping 'spl-old'); keeppkg fails (no artifact dir)
@@ -1577,7 +1583,6 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         res = self._run_publish({
             "NEED": '[{"base":"keeppkg","ver":"2.0-1","tag":"2.0-1"},{"base":"spl","ver":"2.0-1","tag":"2.0-1"}]',
             "NEED_PKGS": '{"keeppkg":{"keeppkg":"2.0-1"},"spl":{"spl":"2.0-1"}}',
-            "OUTDATED": '{"keeppkg":1000,"spl":1000}',
             "NOW": "2000",
             "TODAY": "2026-12-13",
             "GRACE_SECONDS": "86400",
@@ -1593,19 +1598,19 @@ class TestPublishPruneAndSafety(unittest.TestCase):
                 {"op": "upload", "files": ["state.txt", "state.txt.sig"]},
             ],
         )
-        # spl-old dropped, spl updated, lagged keeppkg still served!
-        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["keeppkg", "spl"])
+        # spl-old dropped, spl updated, failed keeppkg withdrawn
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["spl"])
         state = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
-        self.assertIn("keeppkg 1.0-1 ok 1000\n", state)
+        self.assertNotIn("keeppkg 1.0-1 ok", state)
         self.assertIn("keeppkg 2.0-1 failed 2026-12-13\n", state)
-        self.assertIn("spl 2.0-1 ok checked\n", state)
+        self.assertIn("spl 2.0-1 ok checked2\n", state)
         self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "keeppkg 2.0-1 new\n")
 
     def test_repo_wipe_guard_aborts_on_inconsistent_assets(self):
         # Only arch-v3.db present, arch-v3.files missing => must abort, never wipe
         self._put_signed_asset("arch-v3.db", make_db_tar([{"name": "keeppkg", "ver": "1.0-1.0"}]))
         self._put_signed_asset("keeppkg-1.0-1.0-x86_64.pkg.tar.zst", make_pkg_tar("keeppkg", "keeppkg", "1.0-1.0"))
-        self._put_signed_asset("state.txt", b"# generated 1000\nkeeppkg 1.0-1 ok\n")
+        self._put_signed_asset("state.txt", b"# generated 1000\nkeeppkg 1.0-1 ok checked2\n")
         res = self._run_publish({"PRUNE": "1", "STALE": "[]", "DROP": "[]", "NOW": "2000", "TODAY": "2026-12-13"})
         self.assertNotEqual(res.returncode, 0)
         self.assertTrue((self.rel_dir / "keeppkg-1.0-1.0-x86_64.pkg.tar.zst").is_file())
@@ -1702,7 +1707,6 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             "PRUNE": "1",
             "STALE": "[]",
             "DROP": "[]",
-            "OUTDATED": "{}",
             "NOW": "2000",
             "TODAY": "2026-12-13",
         })
@@ -1716,7 +1720,6 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             "PRUNE": "1",
             "STALE": "[]",
             "DROP": "[]",
-            "OUTDATED": "{}",
             "NOW": "3000",
             "TODAY": "2026-12-13",
         })
@@ -1781,6 +1784,17 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             self.assertIn("foo 1.0-1 failed 2026-12-13\n", state, label)
             self.assertNotIn("foo 1.0-1 ok", state, label)
 
+        # A value like %NAME% would be read as a section header in the db desc file.
+        for line in (b"pkgdesc = %NAME%", b"pkgdesc =  %BASE% ", b"license=%VERSION%", b"url %X%"):
+            pkg_path.write_bytes(make_raw_pkg_tar([
+                (".PKGINFO", b"pkgname = foo\npkgbase = foo\npkgver = 1.0-1.0\n" + line + b"\n"),
+                (".BUILDINFO", b"format = 2\nbuildenv = check\n"),
+            ]))
+            res = self._run_publish(env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("invalid or spoofed .PKGINFO", res.stderr, line)
+            self.assertFalse((self.rel_dir / "arch-v3.db").exists(), line)
+
         # Positive control: valid single .PKGINFO with comments and '=' inside other fields succeeds
         pkg_path.write_bytes(make_raw_pkg_tar([
             (
@@ -1807,7 +1821,7 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         orig_systemd = make_pkg_tar("systemd", "systemd", "257-1.0")
         self._put_signed_asset("systemd-257-1.0-x86_64.pkg.tar.zst", orig_systemd)
         orig_systemd_sig = (self.rel_dir / "systemd-257-1.0-x86_64.pkg.tar.zst.sig").read_bytes()
-        self._put_signed_asset("state.txt", b"# generated 1000\nsystemd 257-1 ok\n")
+        self._put_signed_asset("state.txt", b"# generated 1000\nsystemd 257-1 ok checked2\n")
 
         foo_dir = self.work_dir / "pkgs" / "pkg-foo"
         foo_dir.mkdir(parents=True)
@@ -1891,13 +1905,12 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         self.assertTrue((self.rel_dir / fname).is_file())
         self.assertTrue((self.rel_dir / f"{fname}.sig").is_file())
         self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["tilde"])
-        self.assertIn("tilde 1.0~rc1-1 ok checked\n", (self.rel_dir / "state.txt").read_text(encoding="utf-8"))
+        self.assertIn("tilde 1.0~rc1-1 ok checked2\n", (self.rel_dir / "state.txt").read_text(encoding="utf-8"))
 
         res = self._run_publish({
             "PRUNE": "1",
             "STALE": '["tilde"]',
             "DROP": '["tilde"]',
-            "OUTDATED": "{}",
             "NOW": "3000",
             "TODAY": "2026-12-13",
             "GRACE_SECONDS": "86400",
@@ -1912,7 +1925,6 @@ class TestPublishPruneAndSafety(unittest.TestCase):
             "PRUNE": "1",
             "STALE": "[]",
             "DROP": "[]",
-            "OUTDATED": "{}",
             "NOW": "89400",
             "TODAY": "2026-12-14",
             "GRACE_SECONDS": "86400",
@@ -1932,7 +1944,7 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         self._put_signed_asset("badpkg-1.0-1.0-x86_64.pkg.tar.zst", orig_bad)
         self._put_signed_asset(
             "state.txt",
-            b"# generated 1000\nbadpkg 1.0-1 ok 1000\nbadpkg 2.0-1 failed 2026-12-12\n",
+            b"# generated 1000\nbadpkg 1.0-1 ok checked2\nbadpkg 2.0-1 failed 2026-12-12\n",
         )
 
         # pkg-badpkg has a valid first file followed by an unexpected second file: whole pkgbase rejected
@@ -1950,7 +1962,6 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         res = self._run_publish({
             "NEED": '[{"base":"badpkg","ver":"2.0-1","tag":"2.0-1"},{"base":"goodpkg","ver":"1.0-1","tag":"1.0-1"}]',
             "NEED_PKGS": '{"badpkg":{"badpkg":"2.0-1"},"goodpkg":{"goodpkg":"1.0-1"}}',
-            "OUTDATED": '{"badpkg":1000}',
             "NOW": "2000",
             "TODAY": "2026-12-13",
             "GRACE_SECONDS": "86400",
@@ -1975,12 +1986,12 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         ):
             self.assertFalse((self.rel_dir / rejected).exists(), rejected)
         self.assertEqual((self.rel_dir / "badpkg-1.0-1.0-x86_64.pkg.tar.zst").read_bytes(), orig_bad)
-        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["badpkg", "goodpkg"])
-        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.files").read_bytes()), ["badpkg", "goodpkg"])
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["goodpkg"])
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.files").read_bytes()), ["goodpkg"])
         state = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
-        self.assertIn("badpkg 1.0-1 ok 1000\n", state)
+        self.assertNotIn("badpkg 1.0-1 ok", state)
         self.assertIn("badpkg 2.0-1 failed 2026-12-13\n", state)
-        self.assertIn("goodpkg 1.0-1 ok checked\n", state)
+        self.assertIn("goodpkg 1.0-1 ok checked2\n", state)
         self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "badpkg 2.0-1 new\n")
 
     def test_publish_rejects_nocheck_build_without_buildopts_entry_and_allows_opted_out(self):
@@ -1991,7 +2002,7 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         self._put_signed_asset("arch-v3.db", make_db_tar(entries))
         self._put_signed_asset("arch-v3.files", make_db_tar(entries, include_files=True))
         self._put_signed_asset("foo-1.0-1.0-x86_64.pkg.tar.zst", orig_foo)
-        self._put_signed_asset("state.txt", b"# generated 1000\nfoo 1.0-1 ok 1000\n")
+        self._put_signed_asset("state.txt", b"# generated 1000\nfoo 1.0-1 ok checked2\n")
 
         foo_dir = self.work_dir / "pkgs" / "pkg-foo"
         foo_dir.mkdir(parents=True)
@@ -2005,7 +2016,6 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         res = self._run_publish({
             "NEED": '[{"base":"foo","ver":"2.0-1","tag":"2.0-1"},{"base":"good","ver":"1.0-1","tag":"1.0-1"}]',
             "NEED_PKGS": '{"foo":{"foo":"2.0-1"},"good":{"good":"1.0-1"}}',
-            "OUTDATED": '{"foo":1000}',
             "NOW": "2000",
             "TODAY": "2026-12-13",
         })
@@ -2015,11 +2025,11 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         self.assertFalse((self.rel_dir / "foo-2.0-1.0-x86_64.pkg.tar.zst.sig").exists())
         self.assertEqual((self.rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst").read_bytes(), orig_foo)
         self.assertTrue((self.rel_dir / "good-1.0-1.0-x86_64.pkg.tar.zst").is_file())
-        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["foo", "good"])
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["good"])
         state = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
-        self.assertIn("foo 1.0-1 ok 1000\n", state)
+        self.assertNotIn("foo 1.0-1 ok", state)
         self.assertIn("foo 2.0-1 failed 2026-12-13\n", state)
-        self.assertIn("good 1.0-1 ok checked\n", state)
+        self.assertIn("good 1.0-1 ok checked2\n", state)
         self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "foo 2.0-1 new\n")
 
         # With an explicit nocheck <reason> entry in buildopts.conf, foo 2.0-1 is allowed to publish
@@ -2027,7 +2037,6 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         res = self._run_publish({
             "NEED": '[{"base":"foo","ver":"2.0-1","tag":"2.0-1"}]',
             "NEED_PKGS": '{"foo":{"foo":"2.0-1"}}',
-            "OUTDATED": '{"foo":1000}',
             "NOW": "3000",
             "TODAY": "2026-12-13",
         })
@@ -2035,7 +2044,7 @@ class TestPublishPruneAndSafety(unittest.TestCase):
         self.assertTrue((self.rel_dir / "foo-2.0-1.0-x86_64.pkg.tar.zst").is_file())
         self.assertTrue((self.rel_dir / "foo-2.0-1.0-x86_64.pkg.tar.zst.sig").is_file())
         state2 = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
-        self.assertIn("foo 2.0-1 ok checked\n", state2)
+        self.assertIn("foo 2.0-1 ok checked2\n", state2)
         self.assertNotIn("foo 2.0-1 failed", state2)
         self.assertEqual((self.work_dir / "failures.txt").read_text(encoding="utf-8"), "")
 
@@ -2333,7 +2342,7 @@ class TestBuildCheckAndBuildopts(unittest.TestCase):
         put_signed("arch-v3.db", make_db_tar(entries))
         put_signed("arch-v3.files", make_db_tar(entries, include_files=True))
         put_signed("baz-1.0-1.0-x86_64.pkg.tar.zst", orig_baz)
-        put_signed("state.txt", b"# generated 1000\nbaz 1.0-1 ok 1000\n")
+        put_signed("state.txt", b"# generated 1000\nbaz 1.0-1 ok checked2\n")
 
         # 1. foo built with nocheck, bar built with check, baz fails check()
         res_foo, out_foo, _, _ = self._run_build("foo", "1.0-1", buildopts_text="foo\tnocheck\trequires GPU\n")
@@ -2350,13 +2359,12 @@ class TestBuildCheckAndBuildopts(unittest.TestCase):
             for p in src_out.glob("*.pkg.tar.zst"):
                 shutil.copyfile(p, dst / p.name)
 
-        # Publish with empty buildopts.conf: bar publishes, foo rejected (no nocheck), baz stays at 1.0-1
+        # Publish with empty buildopts.conf: bar publishes, foo rejected (no nocheck), baz is withdrawn
         pub_conf = pub_work / "buildopts.conf"
         pub_conf.write_text("", encoding="utf-8")
         res = run_pub({
             "NEED": '[{"base":"foo","ver":"1.0-1","tag":"1.0-1"},{"base":"bar","ver":"1.0-1","tag":"1.0-1"},{"base":"baz","ver":"2.0-1","tag":"2.0-1"}]',
             "NEED_PKGS": '{"foo":{"foo":"1.0-1"},"bar":{"bar":"1.0-1"},"baz":{"baz":"2.0-1"}}',
-            "OUTDATED": '{"baz":1000}',
             "NOW": "2000",
             "TODAY": "2026-12-13",
         })
@@ -2366,11 +2374,11 @@ class TestBuildCheckAndBuildopts(unittest.TestCase):
         self.assertFalse((rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst").exists())
         self.assertFalse((rel_dir / "baz-2.0-1.0-x86_64.pkg.tar.zst").exists())
         self.assertEqual((rel_dir / "baz-1.0-1.0-x86_64.pkg.tar.zst").read_bytes(), orig_baz)
-        self.assertEqual(db_pkg_names((rel_dir / "arch-v3.db").read_bytes()), ["bar", "baz"])
+        self.assertEqual(db_pkg_names((rel_dir / "arch-v3.db").read_bytes()), ["bar"])
         state = (rel_dir / "state.txt").read_text(encoding="utf-8")
-        self.assertIn("bar 1.0-1 ok checked\n", state)
+        self.assertIn("bar 1.0-1 ok checked2\n", state)
         self.assertIn("foo 1.0-1 failed 2026-12-13\n", state)
-        self.assertIn("baz 1.0-1 ok 1000\n", state)
+        self.assertNotIn("baz 1.0-1 ok", state)
         self.assertIn("baz 2.0-1 failed 2026-12-13\n", state)
         self.assertEqual((pub_work / "failures.txt").read_text(encoding="utf-8"), "foo 1.0-1 new\nbaz 2.0-1 new\n")
 
@@ -2379,14 +2387,13 @@ class TestBuildCheckAndBuildopts(unittest.TestCase):
         res = run_pub({
             "NEED": '[{"base":"foo","ver":"1.0-1","tag":"1.0-1"}]',
             "NEED_PKGS": '{"foo":{"foo":"1.0-1"}}',
-            "OUTDATED": '{"baz":1000}',
             "NOW": "3000",
             "TODAY": "2026-12-13",
         })
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue((rel_dir / "foo-1.0-1.0-x86_64.pkg.tar.zst").is_file())
-        self.assertEqual(db_pkg_names((rel_dir / "arch-v3.db").read_bytes()), ["bar", "baz", "foo"])
-        self.assertIn("foo 1.0-1 ok checked\n", (rel_dir / "state.txt").read_text(encoding="utf-8"))
+        self.assertEqual(db_pkg_names((rel_dir / "arch-v3.db").read_bytes()), ["bar", "foo"])
+        self.assertIn("foo 1.0-1 ok checked2\n", (rel_dir / "state.txt").read_text(encoding="utf-8"))
         self.assertEqual((pub_work / "failures.txt").read_text(encoding="utf-8"), "")
 
 
@@ -2948,40 +2955,38 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
             self._put_signed_asset(e["filename"], make_pkg_tar(e["name"], e["base"], e["ver"]))
         self._put_signed_asset(
             "state.txt",
-            f"# generated {t_day1}\nkeeppkg 1.0-1 ok checked\nlilv 1.0-1 ok {t_day1} checked\n".encode("utf-8"),
+            f"# generated {t_day1}\nkeeppkg 1.0-1 ok checked2\nlilv 1.0-1 ok checked2\n".encode("utf-8"),
         )
 
-        # Day 1 failure: streak=1, lilv still kept in db/files (<=7d lag)
+        # Day 1 failure: streak=1, old lilv withdrawn at once
         res, out = self._run_plan(["keeppkg", "lilv"], now=t_day1)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual([x["base"] for x in json.loads(out["need"])], ["lilv"])
         res = self._run_publish({
             "NEED": out["need"],
             "NEED_PKGS": out["need_pkgs"],
-            "OUTDATED": out["outdated"],
             "NOW": str(t_day1),
             "GRACE_SECONDS": "86400",
         })
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["keeppkg", "lilv", "lilv-docs"])
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["keeppkg"])
         st1 = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
         self.assertIn("# timeout lilv 1 0 0\n", st1)
-        self.assertIn("lilv 1.0-1 ok ", st1)
+        self.assertNotIn("lilv 1.0-1 ok", st1)
         self.assertIn("lilv 2.0-1 failed 2026-12-01\n", st1)
 
-        # Day 2 failure: streak=2, lilv still kept in db/files
+        # Day 2 failure: streak=2
         res, out = self._run_plan(["keeppkg", "lilv"], now=t_day2)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual([x["base"] for x in json.loads(out["need"])], ["lilv"])
         res = self._run_publish({
             "NEED": out["need"],
             "NEED_PKGS": out["need_pkgs"],
-            "OUTDATED": out["outdated"],
             "NOW": str(t_day2),
             "GRACE_SECONDS": "86400",
         })
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["keeppkg", "lilv", "lilv-docs"])
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["keeppkg"])
         st2 = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
         self.assertIn("# timeout lilv 2 0 0\n", st2)
         self.assertIn("lilv 2.0-1 failed 2026-12-02\n", st2)
@@ -2993,7 +2998,6 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
         res = self._run_publish({
             "NEED": out["need"],
             "NEED_PKGS": out["need_pkgs"],
-            "OUTDATED": out["outdated"],
             "NOW": str(t_day3),
             "GRACE_SECONDS": "86400",
         })
@@ -3004,8 +3008,8 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
         self.assertIn(f"# timeout lilv 0 1 {until_1w}\n", st3)
         self.assertIn("lilv 2.0-1 failed 2026-12-03\n", st3)
         self.assertNotIn("lilv 1.0-1 ok", st3)
-        self.assertIn(f"# grace lilv-1.0-1.0-x86_64.pkg.tar.zst {t_day3 + 86400}\n", st3)
-        self.assertIn(f"# grace lilv-docs-1.0-1.0-x86_64.pkg.tar.zst {t_day3 + 86400}\n", st3)
+        self.assertIn(f"# grace lilv-1.0-1.0-x86_64.pkg.tar.zst {t_day1 + 86400}\n", st1)
+        self.assertIn(f"# grace lilv-docs-1.0-1.0-x86_64.pkg.tar.zst {t_day1 + 86400}\n", st1)
         self.assertEqual((self.rel_dir / "state.txt.sig").read_bytes(), mock_sig(st3.encode("utf-8")))
 
         # 1 second before 1-week timeout expires: skipped even with RETRY=1 and Arch bump
@@ -3026,7 +3030,6 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
             res = self._run_publish({
                 "NEED": out["need"],
                 "NEED_PKGS": out["need_pkgs"],
-                "OUTDATED": out["outdated"],
                 "NOW": str(ts),
                 "GRACE_SECONDS": "86400",
             })
@@ -3049,7 +3052,6 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
             res = self._run_publish({
                 "NEED": out["need"],
                 "NEED_PKGS": out["need_pkgs"],
-                "OUTDATED": out["outdated"],
                 "NOW": str(ts),
                 "GRACE_SECONDS": "86400",
             })
@@ -3089,13 +3091,12 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
             res = self._run_publish({
                 "NEED": out["need"],
                 "NEED_PKGS": out["need_pkgs"],
-                "OUTDATED": out["outdated"],
                 "NOW": str(ts),
             })
             self.assertEqual(res.returncode, 0, res.stderr)
             st = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
             self.assertIn("# timeout foo 1 0 0\n", st)
-            self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["foo"])
+            self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), [])
 
         # Two failures on Day 2: streak becomes 2 and stays 2 (not 3)
         for idx, ts in enumerate((t_d2_a, t_d2_b)):
@@ -3104,13 +3105,12 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
             res = self._run_publish({
                 "NEED": out["need"],
                 "NEED_PKGS": out["need_pkgs"],
-                "OUTDATED": out["outdated"],
                 "NOW": str(ts),
             })
             self.assertEqual(res.returncode, 0, res.stderr)
             st = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
             self.assertIn("# timeout foo 2 0 0\n", st)
-            self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["foo"])
+            self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), [])
 
         # Gap day (2026-12-03 skipped), failure on Day 4 (2026-12-04) resets consecutive streak to 1
         res, out = self._run_plan(["foo"], now=t_d4)
@@ -3118,13 +3118,12 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
         res = self._run_publish({
             "NEED": out["need"],
             "NEED_PKGS": out["need_pkgs"],
-            "OUTDATED": out["outdated"],
             "NOW": str(t_d4),
         })
         self.assertEqual(res.returncode, 0, res.stderr)
         st = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
         self.assertIn("# timeout foo 1 0 0\n", st)
-        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["foo"])
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), [])
 
     def test_success_resets_timeout_counter_and_rounds(self):
         t0 = utc_epoch(2026, 12, 1, 3)
@@ -3146,13 +3145,12 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
         res = self._run_publish({
             "NEED": out["need"],
             "NEED_PKGS": out["need_pkgs"],
-            "OUTDATED": out["outdated"],
             "NOW": str(t0),
         })
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["foo"])
         st_ok = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
-        self.assertIn("foo 2.0-1 ok checked\n", st_ok)
+        self.assertIn("foo 2.0-1 ok checked2\n", st_ok)
         self.assertNotIn("# timeout foo", st_ok)
         self.assertNotIn("foo 2.0-1 failed", st_ok)
 
@@ -3166,7 +3164,6 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
             res = self._run_publish({
                 "NEED": out["need"],
                 "NEED_PKGS": out["need_pkgs"],
-                "OUTDATED": out["outdated"],
                 "NOW": str(ts),
             })
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -3198,7 +3195,6 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
         res = self._run_publish({
             "NEED": out["need"],
             "NEED_PKGS": out["need_pkgs"],
-            "OUTDATED": out["outdated"],
             "NOW": str(t_day2),
         })
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -3212,7 +3208,6 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
         res = self._run_publish({
             "NEED": out["need"],
             "NEED_PKGS": out["need_pkgs"],
-            "OUTDATED": out["outdated"],
             "NOW": str(t_day3),
         })
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -3222,7 +3217,7 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
 
         # Malformed timeout / failed lines fail closed in plan.sh, publish.sh, and local parse_state
         mod = load_local_module()
-        self.assertEqual(mod.parse_state(old_state, t_day2), {"generated": t_day2, "outdated": {}, "timeouts": {}})
+        self.assertIsNotNone(mod.parse_state(old_state, t_day2))
         malformed_states = [
             ("bare_timeout", f"# generated {t_day3}\n# timeout\n"),
             ("missing_field", f"# generated {t_day3}\n# timeout foo 1 0\n"),
@@ -3276,24 +3271,14 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
             f"# generated {t0}\n"
             f"unmarked-cur 1.0-1 ok\n"
             f"unmarked-lag 1.0-1 ok {t0 - 100}\n"
-            f"checked-cur 1.0-1 ok checked\n"
+            f"checked-cur 1.0-1 ok checked2\n"
             f"checked-lag 1.0-1 ok {t0 - 200} checked\n"
         )
         self._put_signed_asset("state.txt", mixed_state.encode("utf-8"))
 
-        # All 3 parsers accept old (without marker) and new (with checked marker) formats.
+        # All 3 parsers accept the legacy ok forms, but only checked2 counts as published.
         mod = load_local_module()
-        self.assertEqual(
-            mod.parse_state(mixed_state, t0),
-            {
-                "generated": t0,
-                "outdated": {
-                    "unmarked-lag": ("1.0-1", t0 - 100),
-                    "checked-lag": ("1.0-1", t0 - 200),
-                },
-                "timeouts": {},
-            },
-        )
+        self.assertIsNotNone(mod.parse_state(mixed_state, t0))
 
         res_p, out_p = self._run_plan(["unmarked-cur", "unmarked-lag", "checked-cur", "checked-lag"], now=t0)
         self.assertEqual(res_p.returncode, 0, res_p.stderr)
@@ -3301,25 +3286,18 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
             [x["base"] for x in json.loads(out_p["need"])],
             ["checked-lag", "unmarked-cur", "unmarked-lag"],
         )
-        self.assertEqual(json.loads(out_p["stale"]), [])
-        self.assertEqual(
-            json.loads(out_p["outdated"]),
-            {"checked-lag": t0 - 200, "unmarked-lag": t0 - 100},
-        )
+        self.assertEqual(json.loads(out_p["stale"]), ["checked-lag", "unmarked-cur", "unmarked-lag"])
 
         res_pub = self._run_publish({
             "PRUNE": "1",
             "STALE": "[]",
             "DROP": "[]",
-            "OUTDATED": out_p["outdated"],
             "NOW": str(t0),
         })
         self.assertEqual(res_pub.returncode, 0, res_pub.stderr)
         st_after = (self.rel_dir / "state.txt").read_text(encoding="utf-8")
-        self.assertIn("unmarked-cur 1.0-1 ok\n", st_after)
-        self.assertIn(f"unmarked-lag 1.0-1 ok {t0 - 100}\n", st_after)
-        self.assertIn("checked-cur 1.0-1 ok checked\n", st_after)
-        self.assertIn(f"checked-lag 1.0-1 ok {t0 - 200} checked\n", st_after)
+        self.assertEqual([ln for ln in st_after.splitlines() if " ok" in ln and ln[0] != "#"], ["checked-cur 1.0-1 ok checked2"])
+        self.assertEqual(db_pkg_names((self.rel_dir / "arch-v3.db").read_bytes()), ["checked-cur"])
 
         # Unknown 5th token and other malformed ok/failed marker combinations fail closed everywhere.
         bad_states = [
@@ -3327,6 +3305,7 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
             ("unknown_4th_token", f"# generated {t0}\nunmarked-cur 1.0-1 ok bogus\n"),
             ("reversed_checked_ts", f"# generated {t0}\nunmarked-lag 1.0-1 ok checked {t0 - 100}\n"),
             ("duplicate_checked", f"# generated {t0}\nchecked-cur 1.0-1 ok checked checked\n"),
+            ("ts_checked2", f"# generated {t0}\nchecked-cur 1.0-1 ok {t0} checked2\n"),
             ("extra_6th_token", f"# generated {t0}\nchecked-lag 1.0-1 ok {t0 - 200} checked extra\n"),
             ("checked_on_failed", f"# generated {t0}\nunmarked-cur 1.0-1 failed 2026-12-14 checked\n"),
         ]
@@ -3342,7 +3321,7 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
             self.assertIsNone(mod.parse_state(bad_text, t0), f"parse_state must reject {label}")
 
         # Unsigned state.txt carrying the checked marker must fail closed in publish.sh.
-        (self.rel_dir / "state.txt").write_text("checked-cur 1.0-1 ok checked\n", encoding="utf-8")
+        (self.rel_dir / "state.txt").write_text("checked-cur 1.0-1 ok checked2\n", encoding="utf-8")
         if (self.rel_dir / "state.txt.sig").exists():
             (self.rel_dir / "state.txt.sig").unlink()
         res_unsigned = self._run_publish({"PRUNE": "1", "STALE": "[]", "DROP": "[]", "NOW": str(t0)})
@@ -3411,7 +3390,7 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
         self.assertIn(f"# timeout badpkg 0 1 {until}\n", st)
         self.assertNotIn("badpkg 1.0-1 ok", st)
         self.assertNotIn("badpkg 2.0-1 ok", st)
-        self.assertIn("goodpkg 1.0-1 ok checked\n", st)
+        self.assertIn("goodpkg 1.0-1 ok checked2\n", st)
 
         # Dropping timed-out pkgbase from packages.txt cleans its # timeout and failed entries
         res_p2, out_p2 = self._run_plan(["goodpkg"], now=t0 + 20)
@@ -3421,7 +3400,6 @@ class TestFailureTimeoutPolicy(unittest.TestCase):
             "PRUNE": "1",
             "STALE": out_p2["stale"],
             "DROP": out_p2["drop"],
-            "OUTDATED": out_p2["outdated"],
             "NOW": str(t0 + 20),
         })
         self.assertEqual(res_drop.returncode, 0, res_drop.stderr)

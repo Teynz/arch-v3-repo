@@ -187,7 +187,7 @@ class TestBuildoptsSharedGrammar(unittest.TestCase):
             "a@b_1.2+3-4\tmeson\t-Dexamples=disabled\n"
             "other-cmake\tcmake\t-DBUILD_EXAMPLES=OFF\n"
             "foo\tdeps\tdep-one dep-two\n"
-            'foo\tmakepkg\tCFLAGS+=" -O2"; CXXFLAGS+=" -O2"\n'
+            'foo\tmakepkg\tCFLAGS+=" -fPIC"; CXXFLAGS+=" -fPIC"\n'
             "foo\tnocheck\treason\twith\ttabs and 'quotes' (no trailing newline)"
         )
         b = self._run_build("foo", "1.0-1", conf_text=conf, extra_env={"MOCK_CHECK_FAIL": "1"})
@@ -196,7 +196,7 @@ class TestBuildoptsSharedGrammar(unittest.TestCase):
         self.assertTrue(any("dep-one" in call and "dep-two" in call for call in b["pm_calls"]))
         self.assertEqual(len(list(b["out_dir"].glob("*.pkg.tar.zst"))), 1)
 
-        # Verify makepkg -O2 override wins after global -O3 while keeping -march=x86-64-v3.
+        # Per-pkgbase makepkg flags come last; Arch's -O2 stays, no -O3, no FMA contraction.
         flags = subprocess.run(
             [
                 "bash", "-c",
@@ -210,7 +210,10 @@ class TestBuildoptsSharedGrammar(unittest.TestCase):
         self.assertEqual(len(flags), 2)
         for fl in flags:
             self.assertIn("-march=x86-64-v3", fl)
-            self.assertTrue(fl.endswith(" -O2"), fl)
+            self.assertIn(" -O2 ", fl)
+            self.assertIn(" -ffp-contract=off ", fl)
+            self.assertNotIn("-O3", fl)
+            self.assertTrue(fl.endswith(" -fPIC"), fl)
 
         p = self._run_publish(
             "foo",
@@ -393,6 +396,12 @@ class TestBuildoptsSharedGrammar(unittest.TestCase):
         self.assertEqual(p_bad["res"].returncode, 0, p_bad["res"].stderr)
         self.assertIn("skipped check()", p_bad["res"].stderr)
         self.assertFalse((p_bad["rel_dir"] / p_bad["pkg_fname"]).exists())
+
+    def test_build_rejects_point_release(self):
+        b = self._run_build("foo", "1.0-1.1")
+        self.assertNotEqual(b["res"].returncode, 0)
+        self.assertIn("unsupported pkgrel", b["res"].stderr)
+        self.assertEqual(list(b["out_dir"].glob("*.pkg.tar.zst")), [])
 
 
 if __name__ == "__main__":

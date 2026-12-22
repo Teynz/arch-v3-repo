@@ -33,9 +33,10 @@ fi
 cat > "$makepkg_conf_d/zz-v3.conf" <<'EOF'
 CFLAGS="${CFLAGS/-march=x86-64 /-march=x86-64-v3 }"
 CXXFLAGS="${CXXFLAGS/-march=x86-64 /-march=x86-64-v3 }"
-# later flags win over Arch's -O2 / -mtune=generic / -fno-omit-*frame-pointer
-CFLAGS+=" -O3 -mtune=znver3 -fomit-frame-pointer -momit-leaf-frame-pointer"
-CXXFLAGS+=" -O3 -mtune=znver3 -fomit-frame-pointer -momit-leaf-frame-pointer"
+# later flags win over Arch's -mtune=generic / -fno-omit-*frame-pointer; Arch's -O2 stays (-O3 breaks e.g. stoken).
+# x86-64-v3 has FMA: -ffp-contract=off keeps GCC from fusing a*b+c, which changes results (e.g. gd image tests)
+CFLAGS+=" -ffp-contract=off -mtune=znver3 -fomit-frame-pointer -momit-leaf-frame-pointer"
+CXXFLAGS+=" -ffp-contract=off -mtune=znver3 -fomit-frame-pointer -momit-leaf-frame-pointer"
 RUSTFLAGS+=" -C target-cpu=x86-64-v3"
 MAKEFLAGS="-j$(nproc)"
 OPTIONS=("${OPTIONS[@]/#debug/!debug}")
@@ -49,7 +50,12 @@ bash -c '
   shopt -s nullglob
   for f in "$2"/*.conf; do source "$f" || exit 1; done
   echo "CFLAGS=$CFLAGS"
-  [[ $CFLAGS == *-march=x86-64-v3* && $CXXFLAGS == *-march=x86-64-v3* && $CFLAGS == *-O3\ * && $CXXFLAGS == *-mtune=znver3* ]]
+  for f in "$CFLAGS" "$CXXFLAGS"; do
+    for want in -march=x86-64-v3 -O2 -ffp-contract=off -mtune=znver3; do
+      [[ " $f " == *" $want "* ]] || { echo "ERROR: $want missing in: $f" >&2; exit 1; }
+    done
+    [[ $f != *-O3* ]] || { echo "ERROR: unexpected -O3 in: $f" >&2; exit 1; }
+  done
 ' _ "$makepkg_conf" "$makepkg_conf_d"
 
 # GitLab project name: subset of devtools' mapping ('+' -> 'plus', reserved 'tree' -> 'unix-tree');
@@ -127,20 +133,20 @@ bash -c '
   fi
 ' _ "$makepkg_conf" "$makepkg_conf_d" "$expect_buildenv_check"
 
-# pkgrel N -> N.0, N.M -> N.(M+1): makepkg requires a single decimal point;
-# N.0 sorts above Arch's N and strictly below Arch's N.1 point rebuilds.
+# pkgrel N -> N.0: sorts above Arch's N and strictly below Arch's N.1 point rebuilds.
+# Point releases (N.M) are never rebuilt (plan.sh skips them).
 rel=$(awk '
   /^[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\(\)/ { exit }
   /^pkgrel=/ {
     v = substr($0, 8)
     sub(/[[:space:]]*(#.*)?$/, "", v)
     if (v ~ /^"[^"]*"$/ || v ~ /^\047[^\047]*\047$/) v = substr(v, 2, length(v) - 2)
-    if (v ~ /^[0-9]+(\.[0-9]+)?$/) { print v; exit }
+    if (v ~ /^[0-9]+$/) { print v; exit }
     exit 1
   }
-' PKGBUILD)
+' PKGBUILD) || rel=""
 [ -n "$rel" ] || { echo "unsupported pkgrel line" >&2; exit 1; }
-if [[ $rel == *.* ]]; then new="${rel%.*}.$(( 10#${rel#*.} + 1 ))"; else new="$rel.0"; fi
+new=$rel.0
 awk -v new="$new" '!done && /^pkgrel=/ { print "pkgrel=" new; done=1; next } { print }' PKGBUILD > PKGBUILD.tmp
 mv PKGBUILD.tmp PKGBUILD
 echo "pkgrel $rel -> $new"

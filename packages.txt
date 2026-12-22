@@ -1,6 +1,5 @@
 audacity
 brightnessctl
-btrfs-progs
 colord
 cups
 dbus-python
@@ -15,7 +14,6 @@ github-cli
 graphite
 gvfs
 kdsoap
-kmod
 libappindicator
 libcap-ng
 libdbusmenu
@@ -32,12 +30,10 @@ linux-tools
 lpeg
 malcontent
 mbedtls
-mdadm
 neon
 networkmanager
 nextcloud-client
 nodejs-lts-jod
-nss
 numactl
 openldap
 phonon
@@ -58,7 +54,6 @@ spandsp
 spice
 spice-gtk
 stoken
-systemd
 tar
 tinysparql
 tree

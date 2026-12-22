@@ -4,15 +4,15 @@
 #   # generated <utc-epoch>
 #   # grace <asset> <delete-after-utc-epoch>
 #   # timeout <pkgbase> <streak> <rounds> <until-utc-epoch>
-#   <pkgbase> <arch-version> ok [<outdated-since-utc-epoch>] [checked]
+#   <pkgbase> <arch-version> ok checked2   (any other ok form is a legacy build: not published)
 #   <pkgbase> <arch-version> failed <YYYY-MM-DD>
-# 1. PRUNE=1: removes pkgbases in $STALE from db + ok state, removes $DROP from all state,
-#    persists $OUTDATED timestamps, refreshes signed state.txt, and deletes expired grace assets.
-# 2. Publish (PRUNE empty): adds verified builds from ../pkgs/pkg-<base>/ (replacing old subpackages
-#    of each succeeded pkgbase); failed builds keep any still-valid (<= 7d) ok build intact until
-#    FAIL_TIMEOUT_DAYS (default 3) consecutive UTC failure days trigger a failure timeout (1 week
-#    first round, 3 weeks every further round), removing the pkgbase from db/files immediately;
-#    never uploads a pkgbase in active timeout; a successful build resets failure/timeout counters.
+# Both modes withdraw every db package whose pkgbase has no current `ok checked2` entry.
+# 1. PRUNE=1: forgets the ok state of $STALE and all state of $DROP, refreshes signed state.txt,
+#    and deletes expired grace assets.
+# 2. Publish (PRUNE empty): adds verified builds from ../pkgs/pkg-<base>/. A pkgbase in $NEED that was not
+#    built and verified is never served; FAIL_TIMEOUT_DAYS (default 3) consecutive UTC failure days
+#    trigger a failure timeout (1 week first round, 3 weeks every further round), during which it is
+#    neither built nor uploaded; a successful build resets failure/timeout counters.
 # Upload order: packages + signatures, then files + sig, then db + sig, then state + sig;
 # replaced/removed package assets are retained for GRACE_SECONDS (default 24h) before deletion.
 set -euo pipefail
@@ -54,13 +54,8 @@ v3_version() {
   [[ $av == *-* ]] || return 1
   prefix=${av%-*}
   rel=${av##*-}
-  if [[ $rel =~ ^([0-9]+)\.([0-9]+)$ ]]; then
-    printf '%s-%s.%d\n' "$prefix" "${BASH_REMATCH[1]}" "$(( 10#${BASH_REMATCH[2]} + 1 ))"
-  elif [[ $rel =~ ^[0-9]+$ ]]; then
-    printf '%s-%s.0\n' "$prefix" "$rel"
-  else
-    return 1
-  fi
+  [[ $rel =~ ^[0-9]+$ ]] || return 1   # Arch point releases (N.M) are never rebuilt
+  printf '%s-%s.0\n' "$prefix" "$rel"
 }
 
 db_descs() {
@@ -100,15 +95,14 @@ extract_buildinfo() {
   fi
 }
 
-db_names_for_bases() {
+db_names_except_bases() {   # pkgnames in the db whose pkgbase is not listed in the file
   local db=$1 bases_file=$2
-  [ -s "$bases_file" ] || return 0
   db_descs "$db" | awk '
-    FILENAME == ARGV[1] { want[$1] = 1; next }
+    FILENAME == ARGV[1] { keep[$1] = 1; next }
     function flush() {
       if (name != "") {
         if (base == "") base = name
-        if (base in want) print name
+        if (!(base in keep)) print name
       }
       name = ""; base = ""; key = ""
     }
@@ -140,14 +134,14 @@ fetch() {   # 0 = downloaded, 1 = asset absent, download error = abort
 if fetch state.txt; then
   if fetch state.txt.sig; then
     verify_sig state.txt.sig state.txt || { echo "ERROR: state.txt signature invalid" >&2; exit 1; }
-  elif grep -Eq '^#[[:space:]]+(generated|grace|timeout)([[:space:]]|$)|[[:space:]]ok[[:space:]]+([0-9]+|checked)([[:space:]]|$)' state.txt; then
+  elif grep -Eq '^#[[:space:]]+(generated|grace|timeout)([[:space:]]|$)|[[:space:]]ok[[:space:]]+([0-9]+|checked2?)([[:space:]]|$)' state.txt; then
     echo "ERROR: missing state.txt.sig for signed-format state.txt" >&2; exit 1
   fi
 else
   : > state.txt
 fi
 
-declare -A prev_ok=() prev_outdated=() prev_checked=() prev_fail=() prev_fdate=() had_fail=() grace=()
+declare -A prev_ok=() prev_fail=() prev_fdate=() had_fail=() grace=()
 declare -A prev_streak=() prev_rounds=() prev_until=() seen_timeout=()
 state_generated=""
 while IFS= read -r line || [ -n "$line" ]; do
@@ -191,21 +185,11 @@ while IFS= read -r line || [ -n "$line" ]; do
   [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgbase '$b' in state.txt" >&2; exit 1; }
   [[ $v =~ ^[A-Za-z0-9._+~:@-]+$ ]] || { echo "ERROR: unsafe pkgver '$v' in state.txt" >&2; exit 1; }
   if [ "$s" = ok ]; then
-    prev_ok[$b]=$v
-    if [ -n "${m:-}" ]; then
-      [[ $d =~ ^[0-9]+$ ]] || { echo "ERROR: invalid outdated timestamp '$d' in state.txt" >&2; exit 1; }
-      [ "$m" = checked ] || { echo "ERROR: invalid ok marker '$m' in state.txt" >&2; exit 1; }
-      prev_outdated[$b]=$d
-      prev_checked[$b]=1
-    elif [ -n "${d:-}" ]; then
-      if [ "$d" = checked ]; then
-        prev_checked[$b]=1
-      elif [[ $d =~ ^[0-9]+$ ]]; then
-        prev_outdated[$b]=$d
-      else
-        echo "ERROR: invalid outdated timestamp or marker '$d' in state.txt" >&2; exit 1
-      fi
-    fi
+    case "${d:-}${m:+ $m}" in
+      checked2) prev_ok[$b]=$v ;;
+      ''|checked) ;;   # legacy marker: not published
+      *) [[ "$d${m:+ $m}" =~ ^[0-9]+(\ checked)?$ ]] || { echo "ERROR: invalid ok marker '$d${m:+ $m}' in state.txt" >&2; exit 1; } ;;
+    esac
   elif [ "$s" = failed ]; then
     if [ -n "${m:-}" ]; then
       echo "ERROR: malformed state.txt line: $line" >&2; exit 1
@@ -259,58 +243,26 @@ jq -r '.[]' <<<"$DROP" > "$tmp/drop.txt"
 while IFS= read -r b || [ -n "$b" ]; do
   [ -n "$b" ] || continue
   [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe STALE pkgbase '$b'" >&2; exit 1; }
-  unset "prev_ok[$b]" "prev_outdated[$b]" "prev_checked[$b]"
+  unset "prev_ok[$b]"
 done < "$tmp/stale.txt"
 
 while IFS= read -r b || [ -n "$b" ]; do
   [ -n "$b" ] || continue
   [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe DROP pkgbase '$b'" >&2; exit 1; }
-  unset "prev_ok[$b]" "prev_outdated[$b]" "prev_checked[$b]" "prev_fail[$b]" "prev_fdate[$b]" "prev_streak[$b]" "prev_rounds[$b]" "prev_until[$b]"
+  unset "prev_ok[$b]" "prev_fail[$b]" "prev_fdate[$b]" "prev_streak[$b]" "prev_rounds[$b]" "prev_until[$b]"
 done < "$tmp/drop.txt"
 
 for b in "${!prev_ok[@]}"; do
   t_until=${prev_until[$b]:-0}
   if (( t_until > NOW )); then
-    unset "prev_ok[$b]" "prev_outdated[$b]" "prev_checked[$b]"
-    printf '%s\n' "$b" >> "$tmp/stale.txt"
+    unset "prev_ok[$b]"
   fi
 done
-
-if (( have_db == 1 )) && [ -s "$tmp/stale.txt" ]; then
-  db_names_for_bases "$R.db.tar.zst" "$tmp/stale.txt" > "$tmp/old_pkgs.txt"
-  mapfile -t old_pkgs < "$tmp/old_pkgs.txt"
-  if (( ${#old_pkgs[@]} )); then
-    for pn in "${old_pkgs[@]}"; do
-      [[ $pn =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgname '$pn'" >&2; exit 1; }
-    done
-    repo-remove "$R.db.tar.zst" "${old_pkgs[@]}"
-    db_changed=1
-  fi
-fi
-
-if [ -n "${OUTDATED:-}" ]; then
-  jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<<"$OUTDATED" > "$tmp/outdated.tsv"
-  declare -A outdated_map=()
-  while IFS=$'\t' read -r b ts; do
-    [ -n "$b" ] || continue
-    [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe OUTDATED pkgbase '$b'" >&2; exit 1; }
-    [[ $ts =~ ^[0-9]+$ ]] || { echo "ERROR: invalid OUTDATED timestamp '$ts' for '$b'" >&2; exit 1; }
-    outdated_map[$b]=$ts
-  done < "$tmp/outdated.tsv"
-  for b in "${!prev_ok[@]}"; do
-    if [ -n "${outdated_map[$b]:-}" ]; then
-      prev_outdated[$b]=${outdated_map[$b]}
-    else
-      unset "prev_outdated[$b]"
-    fi
-  done
-fi
 
 new=()
 verified_srcs=()
 verified_dests=()
-replaced_bases=()
-declare -A seen_dest=()
+declare -A seen_dest=() succeeded_ver=()
 if [ -z "${PRUNE:-}" ]; then
   [ -f "$BUILDOPTS_FILE" ] || { echo "ERROR: missing buildopts file '$BUILDOPTS_FILE'" >&2; exit 1; }
   declare -A nocheck_allowed=()
@@ -348,23 +300,21 @@ if [ -z "${PRUNE:-}" ]; then
     [ -n "$eb" ] || continue
     [[ $eb =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe NEED_PKGS pkgbase '$eb'" >&2; exit 1; }
     [[ $epn =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe NEED_PKGS pkgname '$epn'" >&2; exit 1; }
-    [[ $epv =~ ^([0-9]+:)?[A-Za-z0-9._+~]+-[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: unsafe NEED_PKGS pkgver '$epv'" >&2; exit 1; }
+    [[ $epv =~ ^([0-9]+:)?[A-Za-z0-9._+~]+-[0-9]+$ ]] || { echo "ERROR: unsafe NEED_PKGS pkgver '$epv'" >&2; exit 1; }
     exp_sub_ver["$eb/$epn"]=$epv
     exp_pkg_cnt[$eb]=$(( ${exp_pkg_cnt[$eb]:-0} + 1 ))
   done < "$tmp/need_pkgs.tsv"
 
-  declare -A succeeded_ver=()
   failed_lines=()
   while IFS=$'\t' read -r b v; do
     [ -n "$b" ] || continue
     [[ $b =~ ^[A-Za-z0-9@_][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe NEED pkgbase '$b'" >&2; exit 1; }
-    [[ $v =~ ^([0-9]+:)?[A-Za-z0-9._+~]+-[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: unsafe NEED pkgver '$v'" >&2; exit 1; }
+    [[ $v =~ ^([0-9]+:)?[A-Za-z0-9._+~]+-[0-9]+$ ]] || { echo "ERROR: unsafe NEED pkgver '$v'" >&2; exit 1; }
     (( ${exp_pkg_cnt[$b]:-0} > 0 )) || { echo "ERROR: missing NEED_PKGS allow-list for $b" >&2; exit 1; }
+    unset "prev_ok[$b]"   # served again only after a verified build below
     t_until=${prev_until[$b]:-0}
     if (( t_until > NOW )); then
       echo "ERROR: refusing to publish $b: in failure timeout until $t_until (now=$NOW)" >&2
-      unset "prev_ok[$b]" "prev_outdated[$b]" "prev_checked[$b]"
-      replaced_bases+=("$b")
       continue
     fi
     art_dir="../pkgs/pkg-$b"
@@ -427,6 +377,11 @@ if [ -z "${PRUNE:-}" ]; then
             } else {
               bad = 1
             }
+          }
+          {   # value as repo-add reads it; "%X%" would become a section header in the db desc
+            val = $0
+            sub(/^ *[^ =]*[ =]*/, "", val); sub(/[[:space:]]+$/, "", val)
+            if (val ~ /^%.*%$/) bad = 1
           }
           END {
             if (bad || c["pkgbase"] != 1 || c["pkgname"] != 1 || c["pkgver"] != 1) exit 1
@@ -543,7 +498,6 @@ if [ -z "${PRUNE:-}" ]; then
           verified_srcs+=("${base_srcs[$i]}")
           verified_dests+=("${base_dests[$i]}")
         done
-        replaced_bases+=("$b")
         succeeded_ver[$b]=$v
       else
         failed_lines+=("$b"$'\t'"$v"$'\t'"1")
@@ -558,11 +512,6 @@ if [ -z "${PRUNE:-}" ]; then
     cp -- "${verified_srcs[$i]}" "${verified_dests[$i]}"
     sign "${verified_dests[$i]}"
     new+=("${verified_dests[$i]}")
-  done
-  for b in "${!succeeded_ver[@]}"; do
-    prev_ok[$b]=${succeeded_ver[$b]}
-    prev_checked[$b]=1
-    unset "prev_outdated[$b]" "prev_fail[$b]" "prev_fdate[$b]" "prev_streak[$b]" "prev_rounds[$b]" "prev_until[$b]"
   done
   if (( ${#failed_lines[@]} )); then
     for fl in "${failed_lines[@]}"; do
@@ -589,8 +538,6 @@ if [ -z "${PRUNE:-}" ]; then
         prev_streak[$b]=0
         prev_rounds[$b]=$new_rounds
         prev_until[$b]=$(( NOW + dur ))
-        unset "prev_ok[$b]" "prev_outdated[$b]" "prev_checked[$b]"
-        replaced_bases+=("$b")
       else
         prev_streak[$b]=$new_streak
         prev_rounds[$b]=$old_rounds
@@ -603,24 +550,30 @@ if [ -z "${PRUNE:-}" ]; then
       fi
     done
   fi
+fi
 
-  if (( ${#replaced_bases[@]} )) && (( have_db == 1 )); then
-    printf '%s\n' "${replaced_bases[@]}" > "$tmp/replaced.txt"
-    db_names_for_bases "$R.db.tar.zst" "$tmp/replaced.txt" > "$tmp/repl_pkgs.txt"
-    mapfile -t repl_pkgs < "$tmp/repl_pkgs.txt"
-    if (( ${#repl_pkgs[@]} )); then
-      for pn in "${repl_pkgs[@]}"; do
-        [[ $pn =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgname '$pn'" >&2; exit 1; }
-      done
-      repo-remove "$R.db.tar.zst" "${repl_pkgs[@]}"
-      db_changed=1
-    fi
-  fi
-  if (( ${#new[@]} )); then
-    repo-add "$R.db.tar.zst" "${new[@]}"
+# Withdraw everything without a current ok entry, including the previous build of a rebuilt pkgbase.
+if (( have_db == 1 )); then
+  : > "$tmp/keep.txt"
+  (( ${#prev_ok[@]} == 0 )) || printf '%s\n' "${!prev_ok[@]}" > "$tmp/keep.txt"
+  db_names_except_bases "$R.db.tar.zst" "$tmp/keep.txt" > "$tmp/old_pkgs.txt"
+  mapfile -t old_pkgs < "$tmp/old_pkgs.txt"
+  if (( ${#old_pkgs[@]} )); then
+    for pn in "${old_pkgs[@]}"; do
+      [[ $pn =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$ ]] || { echo "ERROR: unsafe pkgname '$pn'" >&2; exit 1; }
+    done
+    repo-remove "$R.db.tar.zst" "${old_pkgs[@]}"
     db_changed=1
   fi
 fi
+if (( ${#new[@]} )); then
+  repo-add "$R.db.tar.zst" "${new[@]}"
+  db_changed=1
+fi
+for b in "${!succeeded_ver[@]}"; do
+  prev_ok[$b]=${succeeded_ver[$b]}
+  unset "prev_fail[$b]" "prev_fdate[$b]" "prev_streak[$b]" "prev_rounds[$b]" "prev_until[$b]"
+done
 
 # Compute referenced assets and apply GRACE_SECONDS retention to unreferenced assets.
 declare -A ref=()
@@ -684,7 +637,7 @@ done
 
 {
   echo "# generated $NOW"
-  echo "# pkgbase arch-version ok [outdated_since] [checked] | failed YYYY-MM-DD"
+  echo "# pkgbase arch-version ok checked2 | failed YYYY-MM-DD"
   if (( ${#grace_lines[@]} )); then
     printf '%s\n' "${grace_lines[@]}" | sort
   fi
@@ -693,14 +646,7 @@ done
   fi
   {
     for b in "${!prev_ok[@]}"; do
-      suffix=""
-      if [ -n "${prev_outdated[$b]:-}" ]; then
-        suffix+=" ${prev_outdated[$b]}"
-      fi
-      if [ -n "${prev_checked[$b]:-}" ]; then
-        suffix+=" checked"
-      fi
-      printf '%s %s ok%s\n' "$b" "${prev_ok[$b]}" "$suffix"
+      printf '%s %s ok checked2\n' "$b" "${prev_ok[$b]}"
     done
     for b in "${!prev_fail[@]}"; do
       if [ -n "${prev_fdate[$b]:-}" ]; then
