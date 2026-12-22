@@ -6,6 +6,7 @@ Runnable offline with no external dependencies, network, systemd, or /etc access
 import datetime
 import email.utils
 import hashlib
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -701,14 +702,14 @@ class TestVersionComparison(unittest.TestCase):
     def test_v3_version_mapping(self):
         self.assertEqual(self.mod.v3_version("1.0-1"), "1.0-1.0")
         self.assertEqual(self.mod.v3_version("1:2.3-4"), "1:2.3-4.0")
-        self.assertEqual(self.mod.v3_version("1.0-1.1"), "1.0-1.2")
-        self.assertEqual(self.mod.v3_version("1.0-1.08"), "1.0-1.9")
-        self.assertEqual(self.mod.v3_version("1.0-1.0"), "1.0-1.1")
-        self.assertIsNone(self.mod.v3_version("1.0"))
-        self.assertIsNone(self.mod.v3_version("1.0-1.2.3"))
-        self.assertEqual(self.mod.valid_v3_versions("1.0-1"), ("1.0-1.0", "1.0-1.1"))
-        self.assertEqual(self.mod.valid_v3_versions("1.0-1.1"), ("1.0-1.2",))
-        self.assertEqual(self.mod.valid_v3_versions("1.0"), ())
+        for unsupported in ("1.0", "1.0-1.1", "1.0-1.0", "1.0-1.2.3"):
+            self.assertIsNone(self.mod.v3_version(unsupported), unsupported)
+
+    def test_base_version_selection_matches_plan(self):
+        bv = self.mod.base_version
+        self.assertEqual(bv("a", {"a": "1-1", "b": "2-1", "c": "2-1"}), "1-1")
+        self.assertEqual(bv("base", {"x": "1:2.0-1", "y": "6.12-1", "z": "6.12-1"}), "6.12-1")
+        self.assertEqual(bv("base", {"x": "2-1", "y": "1-1"}), "1-1")
 
     def test_vercmp_pkgrel_ordering(self):
         vc = self.mod.vercmp
@@ -803,6 +804,10 @@ class _LocalFilterBase(unittest.TestCase):
         if local_extra is not None:
             (self.sync_dir / "extra.db").write_bytes(make_db_tar(local_extra))
 
+    def set_state(self, now, *lines, valid_sig=True):
+        text = "".join(f"{line}\n" for line in (f"# generated {now}", *lines))
+        self.set_remote_signed("state.txt", text.encode(), valid_sig=valid_sig)
+
     def set_cachy_dbs(self, mapping=None):
         defaults = {
             "cachyos-v3": [{"name": "cachy-v3-only", "ver": "1.0-1"}],
@@ -849,6 +854,9 @@ class TestLocalRoutingAndBoundaries(_LocalFilterBase):
             {"name": "mine-extra", "ver": "3.0-2.0"},
         ]
         self.set_remote_signed("arch-v3.db", make_db_tar(v3_entries))
+        self.set_state(1_700_000_000, *(f"{n} {v} ok checked2" for n, v in (
+            ("in-v3", "1.0-1"), ("in-core-v3", "1.0-1"), ("in-extra-v3", "1.0-1"), ("in-base", "1.0-1"),
+            ("mine-core", "2.0-1"), ("mine-extra", "3.0-2"))))
         out = self.mod.build("db", now=1_700_000_000)
         self.assertEqual(db_pkg_names(out), ["mine-core", "mine-extra"])
 
@@ -875,134 +883,66 @@ class TestLocalRoutingAndBoundaries(_LocalFilterBase):
             {"name": "other-app", "base": "otherpkg", "ver": "1.0-1.0"},
         ]
         self.set_remote_signed("arch-v3.db", make_db_tar(v3_entries))
+        self.set_state(1_700_000_000, "clean 1.0-1 ok checked2", "splitpkg 1.0-1 ok checked2",
+                       "otherpkg 1.0-1 ok checked2")
         out = self.mod.build("db", now=1_700_000_000)
         self.assertEqual(db_pkg_names(out), ["clean"])
 
-    def test_exact_7_day_boundary_lagged_package(self):
+    def test_old_markers_refused_and_only_checked2_served(self):
+        t0 = 1_700_000_000
+        markers = {"new": "ok checked2", "plain": "ok", "checked": "ok checked", "epoch": f"ok {t0}",
+                   "epoch-checked": f"ok {t0} checked", "failed": "failed 2026-12-13"}
+        self.set_cachy_dbs()
+        self.set_arch_dbs(core_entries=[{"name": n, "ver": "1.0-1"} for n in markers],
+                          extra_entries=[{"name": "placeholder", "ver": "1.0-1"}])
+        self.set_remote_signed("arch-v3.db", make_db_tar([{"name": n, "ver": "1.0-1.0"} for n in markers]))
+        self.set_state(t0, *(f"{n} 1.0-1 {m}" for n, m in markers.items()))
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["new"])
+
+    def test_n1_point_release_and_version_bump_refused_at_once(self):
         t0 = 1_700_000_000
         self.set_cachy_dbs()
         self.set_arch_dbs(
-            core_entries=[{"name": "exact", "ver": "1.0-1"}],
-            extra_entries=[
-                {"name": "lagged", "base": "lagged", "ver": "2.0-1"},
-                {"name": "lagged-lib", "base": "lagged", "ver": "2.0-1"},
-            ],
-        )
-        v3_entries = [
-            {"name": "exact", "ver": "1.0-1.0"},
-            {"name": "lagged", "base": "lagged", "ver": "1.0-1.0"},
-            {"name": "lagged-lib", "base": "lagged", "ver": "1.0-1.0"},
-        ]
-        self.set_remote_signed("arch-v3.db", make_db_tar(v3_entries))
-        state_at_boundary = (
-            f"# generated {t0 + SEVEN_DAYS}\n"
-            f"exact 1.0-1 ok\n"
-            f"lagged 1.0-1 ok {t0}\n"
-        ).encode("utf-8")
-        self.set_remote_signed("state.txt", state_at_boundary)
-
-        # Exactly 7 days (604800 s) => still allowed in arch-v3
-        out_exact = self.mod.build("db", now=t0 + SEVEN_DAYS)
-        self.assertEqual(db_pkg_names(out_exact), ["exact", "lagged", "lagged-lib"])
-
-        # 7 days + 1 second (604801 s) => stale => official Arch (dropped from arch-v3)
-        state_after = (
-            f"# generated {t0 + SEVEN_DAYS + 1}\n"
-            f"exact 1.0-1 ok\n"
-            f"lagged 1.0-1 ok {t0}\n"
-        ).encode("utf-8")
-        self.set_remote_signed("state.txt", state_after)
-        out_over = self.mod.build("db", now=t0 + SEVEN_DAYS + 1)
-        self.assertEqual(db_pkg_names(out_over), ["exact"])
-
-    def test_exact_7_day_boundary_state_freshness(self):
-        t0 = 1_700_000_000
-        self.set_cachy_dbs()
-        self.set_arch_dbs(
-            core_entries=[{"name": "exact", "ver": "1.0-1"}],
-            extra_entries=[{"name": "lagged", "ver": "2.0-1"}],
-        )
-        self.set_remote_signed("arch-v3.db", make_db_tar([
-            {"name": "exact", "ver": "1.0-1.0"},
-            {"name": "lagged", "ver": "1.0-1.0"},
-        ]))
-        state_bytes = (
-            f"# generated {t0}\n"
-            f"lagged 1.0-1 ok {t0 + 100}\n"
-        ).encode("utf-8")
-        self.set_remote_signed("state.txt", state_bytes)
-
-        # state.txt age == 7 days => fresh, lagged kept
-        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0 + SEVEN_DAYS)), ["exact", "lagged"])
-        # state.txt age == 7 days + 1 s => stale, strict mode only (lagged dropped, exact kept)
-        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0 + SEVEN_DAYS + 1)), ["exact"])
-
-    def test_epoch_point_pkgrel_ahead_and_local_mirror_routing(self):
-        t0 = 1_700_000_000
-        self.set_cachy_dbs()
-        self.set_arch_dbs(
-            core_entries=[
-                {"name": "ep-ok", "ver": "1:3.7.0-1"},
-                {"name": "pt-lag", "ver": "1.0-1.1"},
-                {"name": "ep-lag", "ver": "1:1.0-1"},
-                {"name": "ahead", "ver": "1.0-1"},
-                {"name": "local-ahead", "ver": "1.0-1"},
-            ],
+            core_entries=[{"name": "exact", "ver": "1:3.7.0-1"}, {"name": "n1", "ver": "1.0-1"},
+                          {"name": "point", "ver": "1.0-1.1"}, {"name": "bumped", "ver": "2.0-1"},
+                          {"name": "local-ahead", "ver": "1.0-1"}, {"name": "local-new", "ver": "1.0-1"},
+                          {"name": "state-old", "ver": "2.0-1"}],
             extra_entries=[{"name": "placeholder", "ver": "1.0-1"}],
-            local_core=[{"name": "local-ahead", "ver": "2.0-1"}],
+            local_core=[{"name": "local-ahead", "ver": "2.0-1"}, {"name": "local-new", "ver": "2.0-1"}],
         )
         self.set_remote_signed("arch-v3.db", make_db_tar([
-            {"name": "ep-ok", "ver": "1:3.7.0-1.0"},
-            {"name": "pt-lag", "ver": "1.0-1.0"},
-            {"name": "ep-lag", "ver": "2.0-1.0"},
-            {"name": "ahead", "ver": "2.0-1.0"},
-            {"name": "local-ahead", "ver": "1.0-1.0"},
+            {"name": "exact", "ver": "1:3.7.0-1.0"}, {"name": "n1", "ver": "1.0-1.1"},
+            {"name": "point", "ver": "1.0-1.2"}, {"name": "bumped", "ver": "1.0-1.0"},
+            {"name": "local-ahead", "ver": "1.0-1.0"}, {"name": "local-new", "ver": "2.0-1.0"},
+            {"name": "state-old", "ver": "2.0-1.0"},
         ]))
-        state_bytes = (
-            f"# generated {t0}\n"
-            f"pt-lag 1.0-1 ok {t0 - 100}\n"
-            f"ep-lag 2.0-1 ok {t0 - 100}\n"
-            f"ahead 2.0-1 ok {t0 - 100}\n"
-        ).encode("utf-8")
-        self.set_remote_signed("state.txt", state_bytes)
-        out = self.mod.build("db", now=t0)
-        # ep-ok exact; pt-lag (1.0-1.0 < 1.0-1.1) and ep-lag (2.0-1.0 < 1:1.0-1) kept <=7d;
-        # ahead (2.0-1.0 > 1.0-1) and local-ahead (no outdated_since for newer local mirror) dropped.
-        self.assertEqual(db_pkg_names(out), ["ep-lag", "ep-ok", "pt-lag"])
+        self.set_state(t0, "exact 1:3.7.0-1 ok checked2", "n1 1.0-1 ok checked2", "point 1.0-1.1 ok checked2",
+                       "bumped 1.0-1 ok checked2", "local-ahead 1.0-1 ok checked2",
+                       "local-new 2.0-1 ok checked2", "state-old 1.0-1 ok checked2")
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact", "local-new"])
 
-    def test_legacy_n1_transition_and_point_release_rejection(self):
+    def test_state_age_boundary(self):
         t0 = 1_700_000_000
         self.set_cachy_dbs()
-        self.set_arch_dbs(
-            core_entries=[
-                {"name": "legacy-ok", "ver": "1.0-1"},
-                {"name": "legacy-lag", "ver": "2.0-1"},
-                {"name": "legacy-collide", "ver": "1.0-1.1"},
-            ],
-            extra_entries=[{"name": "placeholder", "ver": "1.0-1"}],
-        )
-        self.set_remote_signed("arch-v3.db", make_db_tar([
-            {"name": "legacy-ok", "ver": "1.0-1.1"},
-            {"name": "legacy-lag", "ver": "1.0-1.1"},
-            {"name": "legacy-collide", "ver": "1.0-1.1"},
-        ]))
-        state = (
-            f"# generated {t0 + SEVEN_DAYS}\n"
-            f"legacy-ok 1.0-1 ok\n"
-            f"legacy-lag 1.0-1 ok {t0}\n"
-            f"legacy-collide 1.0-1 ok {t0}\n"
-        ).encode("utf-8")
-        self.set_remote_signed("state.txt", state)
-        # Existing N.1 stays usable (exact and <=7d lagged), but N.1 vs Arch N.1 is dropped!
-        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0 + SEVEN_DAYS)), ["legacy-lag", "legacy-ok"])
-        # Past 7d: legacy-lag also drops
-        state_over = (
-            f"# generated {t0 + SEVEN_DAYS + 1}\n"
-            f"legacy-ok 1.0-1 ok\n"
-            f"legacy-lag 1.0-1 ok {t0}\n"
-        ).encode("utf-8")
-        self.set_remote_signed("state.txt", state_over)
-        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0 + SEVEN_DAYS + 1)), ["legacy-ok"])
+        self.set_arch_dbs(core_entries=[{"name": "exact", "ver": "1.0-1"}],
+                          extra_entries=[{"name": "placeholder", "ver": "1.0-1"}])
+        self.set_remote_signed("arch-v3.db", make_db_tar([{"name": "exact", "ver": "1.0-1.0"}]))
+        self.set_state(t0, "exact 1.0-1 ok checked2")
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0 + SEVEN_DAYS)), ["exact"])
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0 + SEVEN_DAYS + 1)), [])
+
+    def test_split_pkgbase_with_differing_subpackage_versions(self):
+        t0 = 1_700_000_000
+        self.set_cachy_dbs()
+        subs = {"perf": "6.12-1", "cpupower": "6.12-1", "usbip": "1:2.0-1"}
+        self.set_arch_dbs(core_entries=[{"name": n, "base": "linux-tools", "ver": v} for n, v in subs.items()],
+                          extra_entries=[{"name": "placeholder", "ver": "1.0-1"}])
+        self.set_remote_signed("arch-v3.db", make_db_tar(
+            [{"name": n, "base": "linux-tools", "ver": f"{v}.0"} for n, v in subs.items()]))
+        self.set_state(t0, "linux-tools 6.12-1 ok checked2")
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["cpupower", "perf", "usbip"])
+        self.set_state(t0, "linux-tools 1:2.0-1 ok checked2")
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), [])
 
     def test_mismatched_pkgbase_rejected_by_local_filter(self):
         self.set_cachy_dbs()
@@ -1014,6 +954,7 @@ class TestLocalRoutingAndBoundaries(_LocalFilterBase):
             {"name": "foo", "base": "foo", "ver": "1.0-1.0"},
             {"name": "systemd", "base": "foo", "ver": "257-1.0"},
         ]))
+        self.set_state(1_700_000_000, "foo 1.0-1 ok checked2")
         # Whole pkgbase 'foo' rejected because systemd's Arch %BASE% != 'foo'
         self.assertEqual(db_pkg_names(self.mod.build("db", now=1_700_000_000)), [])
 
@@ -1028,8 +969,6 @@ class TestLocalRoutingAndBoundaries(_LocalFilterBase):
             extra_entries=[
                 {"name": "partial-exact", "base": "partial-exact", "ver": "1.0-1"},
                 {"name": "partial-exact-libs", "base": "partial-exact", "ver": "1.0-1"},
-                {"name": "partial-lag", "base": "partial-lag", "ver": "2.0-1"},
-                {"name": "partial-lag-libs", "base": "partial-lag", "ver": "2.0-1"},
                 {"name": "dup-pkg", "base": "dup-pkg", "ver": "1.0-1"},
             ],
         )
@@ -1037,15 +976,12 @@ class TestLocalRoutingAndBoundaries(_LocalFilterBase):
             {"name": "ok-split", "base": "ok-split", "ver": "1.0-1.0"},
             {"name": "ok-split-libs", "base": "ok-split", "ver": "1.0-1.0"},
             {"name": "partial-exact", "base": "partial-exact", "ver": "1.0-1.0"},
-            {"name": "partial-lag", "base": "partial-lag", "ver": "1.0-1.0"},
             {"name": "dup-pkg", "base": "dup-pkg", "ver": "1.0-1.0"},
             {"name": "dup-pkg", "base": "dup-pkg", "ver": "1.0-1.1"},
         ]))
-        self.set_remote_signed(
-            "state.txt",
-            f"# generated {t0}\npartial-lag 1.0-1 ok {t0}\n".encode("utf-8"),
-        )
-        # Only complete split pkgbase kept; missing subpackage (exact or lagged) and duplicate %NAME% dropped.
+        self.set_state(t0, "ok-split 1.0-1 ok checked2", "partial-exact 1.0-1 ok checked2",
+                       "dup-pkg 1.0-1 ok checked2")
+        # Only complete split pkgbase kept; missing subpackage and duplicate %NAME% dropped.
         self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["ok-split", "ok-split-libs"])
 
     def test_http_handler_routing_redirect_head_and_error_preserves_served(self):
@@ -1062,7 +998,7 @@ class TestLocalRoutingAndBoundaries(_LocalFilterBase):
         ]
         self.set_remote_signed("arch-v3.db", make_db_tar(v3))
         self.set_remote_signed("arch-v3.files", make_db_tar(v3, include_files=True))
-        self.set_remote_signed("state.txt", f"# generated {t0}\nold 1.0-1 ok {t0 - SEVEN_DAYS - 10}\n".encode())
+        self.set_state(t0, "good 1.0-1 ok checked2", "cachy-pkg 1.0-1 ok checked2", "old 1.0-1 ok checked2")
 
         with mock.patch.object(self.mod.time, "time", return_value=t0):
             status, _, body = send_http_request(self.mod, "GET", "/arch-v3.db")
@@ -1112,6 +1048,7 @@ class TestLocalRoutingAndBoundaries(_LocalFilterBase):
         v3 = [{"name": "tilde", "ver": "1.0~rc1-1.0", "filename": fname}]
         self.set_remote_signed("arch-v3.db", make_db_tar(v3))
         self.set_remote_signed("arch-v3.files", make_db_tar(v3, include_files=True))
+        self.set_state(t0, "tilde 1.0~rc1-1 ok checked2")
 
         with mock.patch.object(self.mod.time, "time", return_value=t0):
             st, _, body = send_http_request(self.mod, "GET", "/arch-v3.db")
@@ -1137,12 +1074,14 @@ class TestLocalFailSafeCorruptMissing(_LocalFilterBase):
         self.set_cachy_dbs()
         self.set_arch_dbs(
             core_entries=[{"name": "exact", "ver": "1.0-1"}],
-            extra_entries=[{"name": "lagged", "ver": "2.0-1"}],
+            extra_entries=[{"name": "other", "ver": "2.0-1"}],
         )
         self.set_remote_signed("arch-v3.db", make_db_tar([
             {"name": "exact", "ver": "1.0-1.0"},
-            {"name": "lagged", "ver": "1.0-1.0"},
+            {"name": "other", "ver": "2.0-1.0"},
         ]))
+        self.set_state(1_700_000_000, "exact 1.0-1 ok checked2", "other 2.0-1 ok checked2")
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=1_700_000_000)), ["exact", "other"])
 
     def test_upstream_db_error_serves_empty_db(self):
         self._setup_valid_base()
@@ -1183,29 +1122,83 @@ class TestLocalFailSafeCorruptMissing(_LocalFilterBase):
             self.set_cachy_dbs({repo: b"corrupt-cachy-db"})
             self.assertEqual(db_pkg_names(self.mod.build("db", now=1_700_000_000)), [], f"corrupt {repo}")
 
-    def test_missing_invalid_corrupt_future_or_mismatched_state_drops_lagged(self):
+    def test_missing_invalid_corrupt_future_or_stale_state_gives_empty_db(self):
         t0 = 1_700_000_000
         self._setup_valid_base()
-        # 1. Missing state.txt
-        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
-        # 2. Invalid signature on state.txt
-        self.set_remote_signed("state.txt", f"# generated {t0}\nlagged 1.0-1 ok {t0}\n".encode(), valid_sig=False)
-        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
-        # 3. Corrupt state.txt (missing # generated)
-        self.set_remote_signed("state.txt", f"lagged 1.0-1 ok {t0}\n".encode())
-        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
-        # 4. Future # generated beyond skew tolerance
-        self.set_remote_signed("state.txt", f"# generated {t0 + 1000}\nlagged 1.0-1 ok {t0}\n".encode())
-        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
-        # 5. state.txt ok_ver does not match v3db build
-        self.set_remote_signed("state.txt", f"# generated {t0}\nlagged 1.5-1 ok {t0}\n".encode())
-        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
-        # 6. Duplicate # generated line rejected
-        self.set_remote_signed("state.txt", f"# generated {t0}\n# generated {t0}\nlagged 1.0-1 ok {t0}\n".encode())
-        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
-        # 7. Trailing unexpected fields rejected
-        self.set_remote_signed("state.txt", f"# generated {t0}\nlagged 1.0-1 ok {t0} extra\n".encode())
-        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), ["exact"])
+        line = "exact 1.0-1 ok checked2"
+        bad = {
+            "bad signature": (f"# generated {t0}\n{line}\n", False),
+            "no generated": (f"{line}\n", True),
+            "future": (f"# generated {t0 + 1000}\n{line}\n", True),
+            "stale": (f"# generated {t0 - SEVEN_DAYS - 1}\n{line}\n", True),
+            "duplicate generated": (f"# generated {t0}\n# generated {t0}\n{line}\n", True),
+            "duplicate ok": (f"# generated {t0}\n{line}\nexact 1.0-1 ok\n", True),
+            "trailing field": (f"# generated {t0}\n{line} extra\n", True),
+            "epoch checked2": (f"# generated {t0}\nexact 1.0-1 ok {t0} checked2\n", True),
+        }
+        for label, (text, valid) in bad.items():
+            self.set_remote_signed("state.txt", text.encode(), valid_sig=valid)
+            self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), [], label)
+        del self.remote[self.mod.GH + "state.txt"]
+        self.assertEqual(db_pkg_names(self.mod.build("db", now=t0)), [], "missing")
+
+
+class TestLocalRevert(unittest.TestCase):
+    def setUp(self):
+        loader = importlib.machinery.SourceFileLoader("arch_v3_revert", str(REPO_ROOT / "local" / "arch-v3-revert"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        self.rv = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.rv)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.rv.SYNC, self.rv.LOCALDB = Path(tmp.name, "sync"), Path(tmp.name, "local")
+        self.rv.SYNC.mkdir()
+        ours, cachy = "Unknown Packager", "CachyOS <admin@cachyos.org>"
+        for name, ver, packager in (
+            ("gone", "1.0-1.0", ours), ("kept", "1.0-1.0", ours), ("in-cachy", "1.0-1.0", ours),
+            ("cachy-own", "1.0-1.0", cachy), ("aur-pkg", "1.0-1.0", ours), ("official", "1.0-1", ours),
+            ("point", "1.0-1.1", ours), ("newer", "1.0-1.0", ours),
+        ):
+            d = self.rv.LOCALDB / f"{name}-{ver}"
+            d.mkdir(parents=True)
+            (d / "desc").write_text(f"%NAME%\n{name}\n\n%VERSION%\n{ver}\n\n%PACKAGER%\n{packager}\n")
+        self._db("core", {"gone": "1.0-1", "kept": "1.0-1", "official": "1.0-1", "point": "1.0-1",
+                          "newer": "2.0-1"})
+        self._db("extra", {"in-cachy": "1.0-1", "cachy-own": "1.0-1"})
+        self._db("cachyos-extra-v3", {"in-cachy": "1.0-1"})
+        self._db("arch-v3", {"kept": "1.0-1.0"})
+
+    def _db(self, repo, pkgs):
+        (self.rv.SYNC / f"{repo}.db").write_bytes(make_db_tar([{"name": n, "ver": v} for n, v in pkgs.items()]))
+
+    def _main(self, argv):
+        out = io.StringIO()
+        with mock.patch.object(self.rv.sys, "stdout", out), mock.patch.object(self.rv.os, "execvp") as ex:
+            self.rv.main(argv)
+        return out.getvalue(), ex
+
+    def test_listing_excludes_foreign_offered_and_upgradable(self):
+        out, ex = self._main([])
+        self.assertEqual([x[:3] for x in self.rv.withdrawn()[1]],
+                         [("gone", "1.0-1.0", "core"), ("in-cachy", "1.0-1.0", "cachyos-extra-v3")])
+        self.assertIn("pacman -S core/gone cachyos-extra-v3/in-cachy", out)
+        self.assertNotIn("WARNING", out)
+        ex.assert_not_called()
+
+    def test_missing_or_empty_db_withdraws_all_and_warns(self):
+        self._db("arch-v3", {})
+        for _ in range(2):
+            out, _ex = self._main([])
+            self.assertIn("temporary network failure", out)
+            self.assertIn("core/kept", out)
+            (self.rv.SYNC / "arch-v3.db").unlink(missing_ok=True)
+
+    def test_apply_needs_root_and_runs_plain_pacman_S(self):
+        with mock.patch.object(self.rv.os, "geteuid", return_value=1000), self.assertRaises(SystemExit):
+            self._main(["--apply"])
+        with mock.patch.object(self.rv.os, "geteuid", return_value=0):
+            _, ex = self._main(["--apply"])
+        ex.assert_called_once_with("pacman", ["pacman", "-S", "core/gone", "cachyos-extra-v3/in-cachy"])
 
 
 class TestPlanCachyAndLag(unittest.TestCase):
@@ -2563,6 +2556,8 @@ class TestLocalFetchCacheAndZstd(unittest.TestCase):
             raise urllib.error.URLError("offline")
 
         with mock.patch.object(self.mod._opener, "open", side_effect=open_arch), \
+             mock.patch.object(self.mod, "upstream_state",
+                               return_value={"published": {"demo": "1.0-1"}, "timeouts": {}}), \
              mock.patch.object(self.mod, "log", lambda _msg: None):
             self.assertEqual(self.mod.keep_set(v3db, now=1_700_000_000), {"demo-1.0-1.0"})
             self.assertFalse((self.cache_dir / "arch-core.db").exists())
@@ -2612,6 +2607,9 @@ class TestLocalFetchCacheAndZstd(unittest.TestCase):
             self.mod.GH + "arch-v3.files": v3_files_zst,
             self.mod.GH + "arch-v3.files.sig": mock_sig(v3_files_zst),
         }
+        state = b"# generated 1700000000\nmine 1.0-1 ok checked2\ncachy-pkg 1.0-1 ok checked2\n"
+        remote[self.mod.GH + "state.txt"] = state
+        remote[self.mod.GH + "state.txt.sig"] = mock_sig(state)
 
         def fake_fetch(url, cache=None):
             val = remote[url]

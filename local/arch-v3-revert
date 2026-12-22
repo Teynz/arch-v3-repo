@@ -1,0 +1,96 @@
+#!/usr/bin/python3 -I
+"""List (or with --apply reinstall) installed arch-v3 builds that [arch-v3] no longer offers.
+
+An installed N.0 sorts above the official N, so pacman -Syu never goes back by itself.
+A package counts as an arch-v3 build if its version is N.0 (integer N), its packager is what our
+makepkg run writes ("Unknown Packager": CachyOS, Arch and Chaotic-AUR set a real one) and Arch
+core/extra or a CachyOS sync db knows its name (which excludes AUR builds).
+The default mode only prints; it is used by the pacman hook and always exits 0.
+--apply (root) runs pacman -S on the official packages, without -y and without --noconfirm.
+"""
+import importlib.util
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+_spec = importlib.util.spec_from_file_location("arch_v3_local", Path(__file__).resolve().with_name("arch-v3-local.py"))
+filt = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(filt)
+
+SYNC = filt.SYNC
+LOCALDB = Path("/var/lib/pacman/local")
+OUR_PACKAGER = "Unknown Packager"
+SELF = "/usr/local/lib/arch-v3-local/arch-v3-revert"
+
+
+def sync_entries(repo):
+    """{pkgname: version} of a synced db; {} if the file is missing or empty."""
+    p = SYNC / f"{repo}.db"
+    if not p.is_file() or not p.stat().st_size:
+        return {}
+    return {k: v[0] for k, v in filt._entries_from_bytes(p.read_bytes()).items()}
+
+
+def installed():
+    for desc in sorted(LOCALDB.glob("*/desc")):
+        fields, key = {}, None
+        for line in desc.read_text(errors="replace").splitlines():
+            if line.startswith("%") and line.endswith("%"):
+                key = line.strip("%")
+            elif line and key:
+                fields.setdefault(key, line)
+        yield fields.get("NAME"), fields.get("VERSION", ""), fields.get("PACKAGER")
+
+
+def withdrawn():
+    """(offered db, [(name, installed version, repo, official version)])"""
+    offered = sync_entries(filt.REPO)
+    official = {}
+    for repo in (*filt.CACHYOS_REPOS, "core", "extra"):     # pacman.conf order: first repo wins
+        for name, ver in sync_entries(repo).items():
+            official.setdefault(name, (repo, ver))
+    found = []
+    for name, ver, packager in installed():
+        if packager != OUR_PACKAGER or not re.fullmatch(r"[^-]+-[0-9]+\.0", ver):
+            continue
+        if name not in official or offered.get(name) == ver:
+            continue
+        repo, new = official[name]
+        if filt.vercmp(new, ver) > 0:       # pacman -Syu replaces it; reverting alone would be a partial upgrade
+            continue
+        found.append((name, ver, repo, new))
+    return offered, found
+
+
+def main(argv):
+    if argv not in ([], ["--apply"]):
+        sys.exit("usage: arch-v3-revert [--apply]")
+    offered, found = withdrawn()
+    if not found:
+        if argv:
+            print("arch-v3-revert: nothing to revert")
+        return
+    if not offered:
+        print(f"arch-v3-revert: WARNING: {filt.REPO}.db is missing or empty, so every arch-v3 build counts as "
+              "withdrawn.\nThis can also be a temporary network failure: run pacman -Syu later and check again.")
+    print(f"arch-v3-revert: {len(found)} installed arch-v3 package(s) no longer offered:")
+    for name, ver, repo, new in found:
+        print(f"  {name} {ver} -> {repo}/{name} {new}")
+    cmd = ["pacman", "-S", *(f"{repo}/{name}" for name, _, repo, _ in found)]
+    if not argv:
+        print(f"To go back to the official packages: sudo {SELF} --apply\n  (runs: {' '.join(cmd)})")
+        return
+    if os.geteuid() != 0:
+        sys.exit("arch-v3-revert: --apply needs root")
+    sys.stdout.flush()
+    os.execvp(cmd[0], cmd)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Exception as ex:
+        print(f"arch-v3-revert: ERROR {type(ex).__name__}: {ex}", file=sys.stderr)
+        sys.exit(1 if sys.argv[1:] else 0)      # listing mode runs in a pacman hook: never fail
